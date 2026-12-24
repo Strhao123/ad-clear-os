@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AdSkipGuard</string>
+    <string name="accessibility_label">AdSkipGuard 开屏跳过</string>
+    <string name="accessibility_description">用于识别并点击应用开屏广告上的“跳过 / 关闭广告”控件，并在检测到广告误跳转到其他应用时执行一次返回。仅在本机处理界面节点，不联网、不上传任何数据。</string>
+</resources>

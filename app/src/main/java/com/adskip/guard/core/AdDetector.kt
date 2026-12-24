@@ -1,0 +1,416 @@
+package com.adskip.guard.core
+
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+
+/**
+ * 无障碍节点识别层：
+ *  - 在指定包名的所有应用窗口里遍历节点树
+ *  - 对“可能是跳过/关闭广告控件”的节点打分，取分数最高且达到阈值的节点
+ *  - 提供节点树抓取，便于为新 App 补充适配规则
+ *
+ * 性能要点：遍历改为迭代 BFS + 找到强候选（分数 ≥ EARLY_STOP_SCORE）立刻停止。
+ * AccessibilityNodeInfo.getChild() 每次都是一次跨进程调用，目标 App 冷启动主线程繁忙时
+ * 单次可能阻塞几十到几百毫秒；遍历整棵 200+ 节点的树可能卡住 1~3 秒。
+ * 而跳过按钮通常在树的上层/前部，早停能把扫描耗时降一个数量级。
+ */
+object AdDetector {
+
+    /** 命中阈值：低于该分数一律不点，宁可不跳过也不误点 */
+    const val SCORE_THRESHOLD = 5
+
+    /** 达到该分数即可认定找到可用跳过控件，停止继续遍历（如 “跳过”+右上+可点击/短文本） */
+    private const val EARLY_STOP_SCORE = 8
+
+    data class Hit(
+        val text: String,
+        val score: Int,
+        /** 跳过控件自身的屏幕坐标区域；手势兜底点击取它的中心 */
+        val bounds: Rect,
+        /** 可直接 ACTION_CLICK 的目标；为 null 时改用手势点击跳过控件中心 */
+        val clickableNode: AccessibilityNodeInfo?,
+        /** 是否带明确的“跳过”词（用于点击后复验是不是点掉了真正的跳过按钮） */
+        val hasSkipWord: Boolean = false
+    )
+
+    /** 明确的“跳过”词根 */
+    private val SKIP_WORDS = listOf("跳过", "跳過", "skip", "关闭广告", "關閉廣告", "关闭开屏", "跳过开屏")
+
+    /** 只有在页面出现广告标识、且位于右上角边角或本身可点击时才当作关闭按钮的短文本（去掉易误伤的单字母 x） */
+    private val CLOSE_TEXTS = listOf("关闭", "關閉", "×", "✕", "✖", "close")
+
+    /**
+     * 明确的广告标识词。已剔除“推广”“开屏”这类正常页面常见词（“推广”链接、“开屏”设置项），
+     * 否则任何带 × / 关闭 按钮的普通弹窗都会因 marker=true 被误点。
+     */
+    private val AD_MARKER_WORDS = listOf("广告", "廣告", "赞助", "贊助", "广告推广", "廣告推廣", "开屏广告", "sponsored", "advertisement")
+
+    /** 纯倒计时：5 / 5s / 5秒 / 跳过5s / 跳过 5 / 5s 跳过 */
+    private val COUNTDOWN = Regex("^\\s*(?:跳过|跳過|skip)?\\s*\\d{1,2}\\s*(?:s|S|秒)?\\s*(?:跳过|跳過|skip)?\\s*$")
+
+    private const val MAX_NODES = 1500
+    private const val MAX_DEPTH = 32
+
+    private data class Item(
+        val node: AccessibilityNodeInfo,
+        val clickableAncestor: AccessibilityNodeInfo?,
+        val depth: Int
+    )
+
+    private class Eval(val score: Int, val detail: String, val hit: Hit?)
+
+    private fun nodeText(node: AccessibilityNodeInfo): String {
+        val t = node.text?.toString()?.trim().orEmpty()
+        val d = node.contentDescription?.toString()?.trim().orEmpty()
+        return when {
+            t.isEmpty() -> d
+            d.isEmpty() -> t
+            else -> "$t $d"
+        }.trim()
+    }
+
+    private fun isAdMarker(text: String): Boolean {
+        val t = text.lowercase()
+        if (t == "ad" || t == "ads" || t == "广告" || t == "廣告") return true
+        return AD_MARKER_WORDS.any { t.contains(it) }
+    }
+
+    /**
+     * “跳过”词匹配：
+     *  - 中文词（跳过/关闭广告…）用包含匹配；
+     *  - 纯 ASCII 词（skip 等）必须按整词匹配，避免 skipping / skipper / 普通英文单词里的 skip 子串误判。
+     */
+    private fun hasSkipWord(text: String, skipWords: List<String>): Boolean {
+        val lower = text.lowercase()
+        for (w in skipWords) {
+            if (w.isNotEmpty() && w.all { it.code < 128 }) {
+                if (containsAsciiWord(lower, w)) return true
+            } else if (lower.contains(w)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun containsAsciiWord(lower: String, word: String): Boolean {
+        var from = 0
+        while (true) {
+            val idx = lower.indexOf(word, from)
+            if (idx < 0) return false
+            val beforeOk = idx == 0 || !lower[idx - 1].isLetterOrDigit()
+            val end = idx + word.length
+            val afterOk = end >= lower.length || !lower[end].isLetterOrDigit()
+            if (beforeOk && afterOk) return true
+            from = idx + 1
+        }
+    }
+
+    data class ScanResult(val hit: Hit?, val note: String, val debug: String = "")
+
+    fun findSkipTarget(service: AccessibilityService, ownerPkg: String): Hit? =
+        scan(service, ownerPkg).hit
+
+    /**
+     * 扫描并返回命中结果；[ScanResult.note] 记录得分最高的几个候选及各项加分 / 排除原因，
+     * 即使没有命中也能看出“差在哪一项”，用于适配新 App。
+     */
+    fun scan(service: AccessibilityService, ownerPkg: String): ScanResult {
+        val metrics = service.resources.displayMetrics
+        val sw = metrics.widthPixels.toLong()
+        val sh = metrics.heightPixels.toLong()
+        if (sw <= 0 || sh <= 0) return ScanResult(null, "")
+        val screenArea = sw * sh
+
+        val extra = try {
+            RuleStore.get(service).current.extraKeywords.map { it.lowercase() }.filter { it.isNotBlank() }
+        } catch (e: Exception) {
+            emptyList()
+        }
+        val skipWords = SKIP_WORDS + extra
+
+        var best: Hit? = null
+        val notes = ArrayList<Triple<Int, String, String>>()
+        var markerAny = false
+        var rootCount = 0
+        var nodeCount = 0
+        var visibleCount = 0
+        // 纯倒计时 / 纯关闭文本：遇到时若还没看到“广告”标识，先暂存；遍历中之后看到标识再回头评估
+        val deferred = ArrayList<Item>()
+
+        val queue = ArrayDeque<Item>()
+        for (root in collectRoots(service, ownerPkg)) {
+            rootCount++
+            queue.addLast(Item(root, null, 0))
+        }
+
+        loop@ while (queue.isNotEmpty() && nodeCount < MAX_NODES) {
+            val item = queue.removeFirst()
+            if (item.depth > MAX_DEPTH) continue
+            nodeCount++
+            val node = item.node
+            val visible = try {
+                node.isVisibleToUser
+            } catch (_: Exception) {
+                false
+            }
+            if (visible) visibleCount++
+            val text = nodeText(node)
+            if (text.isNotEmpty() && isAdMarker(text)) markerAny = true
+
+            if (visible && text.isNotEmpty() && text.length <= 16) {
+                val lower = text.lowercase()
+                val hasSkipWord = hasSkipWord(text, skipWords)
+                val isCountdown = COUNTDOWN.matches(text)
+                val isCloseText = CLOSE_TEXTS.any { lower == it }
+                val isCloseOnly = markerAny && isCloseText
+
+                if (!markerAny && !hasSkipWord && (isCountdown || isCloseText)) {
+                    deferred.add(item)
+                } else if (hasSkipWord || isCountdown || isCloseOnly) {
+                    val ev = evaluate(
+                        node, item.clickableAncestor, text, hasSkipWord, isCountdown,
+                        markerAny, sw, sh, screenArea
+                    )
+                    if (ev.detail.isNotEmpty()) notes.add(Triple(ev.score, text, ev.detail))
+                    if (ev.hit != null && (best == null || ev.score > best.score)) {
+                        best = ev.hit
+                        if (ev.score >= EARLY_STOP_SCORE) break@loop
+                    }
+                }
+            }
+
+            val nextClickable = if (node.isClickable) node else item.clickableAncestor
+            val childCount = try {
+                node.childCount
+            } catch (_: Exception) {
+                0
+            }
+            if (item.depth + 1 <= MAX_DEPTH) {
+                for (i in 0 until childCount) {
+                    if (nodeCount + queue.size >= MAX_NODES) break
+                    val child = try {
+                        node.getChild(i)
+                    } catch (_: Exception) {
+                        null
+                    } ?: continue
+                    queue.addLast(Item(child, nextClickable, item.depth + 1))
+                }
+            }
+        }
+
+        // 兜底重评：页面上确实出现了“广告”标识时，把之前暂存的倒计时/关闭文本重新打分
+        if (markerAny && deferred.isNotEmpty()) {
+            for (item in deferred) {
+                val text = nodeText(item.node)
+                if (text.isEmpty() || text.length > 16) continue
+                val lower = text.lowercase()
+                val hasSkipWord = hasSkipWord(text, skipWords)
+                val isCountdown = COUNTDOWN.matches(text)
+                val isCloseOnly = CLOSE_TEXTS.any { lower == it }
+                if (!hasSkipWord && !isCountdown && !isCloseOnly) continue
+                val ev = evaluate(
+                    item.node, item.clickableAncestor, text, hasSkipWord, isCountdown,
+                    true, sw, sh, screenArea
+                )
+                if (ev.detail.isNotEmpty()) notes.add(Triple(ev.score, text, ev.detail))
+                if (ev.hit != null && (best == null || ev.score > best.score)) best = ev.hit
+            }
+        }
+
+        val note = if (notes.isEmpty() && !markerAny) "" else {
+            val sb = StringBuilder()
+            if (markerAny) sb.append("有广告标识; ")
+            notes.sortedByDescending { it.first }.take(3).forEach {
+                sb.append("候选'${it.second}'[${it.third}] ")
+            }
+            sb.toString().trim()
+        }
+        val debug = "win=$rootCount nodes=$nodeCount visible=$visibleCount"
+        return ScanResult(best, note, debug)
+    }
+
+    /** 给单个候选节点打分；命中且达阈值时产出 [Hit] */
+    private fun evaluate(
+        node: AccessibilityNodeInfo,
+        clickableAncestor: AccessibilityNodeInfo?,
+        text: String,
+        hasSkipWord: Boolean,
+        isCountdown: Boolean,
+        adMarker: Boolean,
+        sw: Long,
+        sh: Long,
+        screenArea: Long
+    ): Eval {
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.isEmpty) return Eval(0, "", null)
+
+        // 整屏区域（广告容器 / 全屏可点击跳转区）绝不点击
+        val nodeArea = bounds.width().toLong() * bounds.height()
+        if (nodeArea >= screenArea * 0.8) return Eval(0, "节点面积≥屏幕80%，疑似全屏跳转区，被排除", null)
+
+        val topRight = bounds.right >= (sw * 0.55).toInt() && bounds.top <= (sh * 0.30).toInt()
+        // 更严格的右上“边角”区域：用于不带“跳过”词、证据较弱的候选（纯倒计时数字、关闭按钮）
+        val topRightCorner = bounds.left >= (sw * 0.70).toInt() && bounds.top <= (sh * 0.22).toInt()
+
+        // 纯倒计时（没有“跳过”字样）只有位于右上边角才可能是跳过按钮；页面中间/中上部的数字一律忽略
+        if (isCountdown && !hasSkipWord && !topRightCorner) {
+            return Eval(0, "纯倒计时且不在右上边角，忽略", null)
+        }
+
+        // 先算可点击目标（门槛判断要用）：优先自身，其次最近的可点击祖先；祖先若覆盖整屏则放弃（防全屏点击跳转）
+        var clickTarget: AccessibilityNodeInfo? = null
+        if (node.isClickable) {
+            clickTarget = node
+        } else if (clickableAncestor != null) {
+            val ab = Rect()
+            clickableAncestor.getBoundsInScreen(ab)
+            val aArea = ab.width().toLong() * ab.height()
+            if (!ab.isEmpty && aArea < screenArea * 0.8) clickTarget = clickableAncestor
+        }
+
+        // 不带“跳过”词的弱候选（页面上的“关闭/×”/纯倒计时数字）：普通页面里很常见，必须多重证据才认可
+        if (!hasSkipWord) {
+            if (!adMarker) return Eval(0, "非跳过词且无广告标识，忽略", null)
+            if (clickTarget == null && !topRightCorner) {
+                return Eval(0, "非跳过词、不在右上边角且不可点击，忽略", null)
+            }
+        }
+
+        var score = 0
+        val parts = ArrayList<String>()
+        when {
+            hasSkipWord -> {
+                score += 5
+                parts.add("跳过词+5")
+            }
+            isCountdown -> {
+                score += 3
+                parts.add("倒计时+3")
+            }
+            else -> {
+                score += 2
+                parts.add("关闭文本+2")
+            }
+        }
+        if (topRight) {
+            score += 3
+            parts.add("右上+3")
+        }
+        if (node.isClickable || clickableAncestor != null) {
+            score += 1
+            parts.add("可点击+1")
+        }
+        if (text.length <= 6) {
+            score += 1
+            parts.add("短文本+1")
+        }
+        if (adMarker) {
+            score += 2
+            parts.add("广告标识+2")
+        }
+        val tail = if (score < SCORE_THRESHOLD) "(低于阈值$SCORE_THRESHOLD)" else ""
+        val detail = parts.joinToString(",") + "=>$score$tail"
+        if (score < SCORE_THRESHOLD) return Eval(score, detail, null)
+
+        return Eval(score, detail, Hit(text, score, bounds, clickTarget, hasSkipWord))
+    }
+
+    private fun collectRoots(service: AccessibilityService, pkg: String): List<AccessibilityNodeInfo> {
+        val roots = ArrayList<AccessibilityNodeInfo>()
+        try {
+            val wins = service.windows
+            if (wins != null) {
+                for (w in wins) {
+                    if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                    val r = w.root ?: continue
+                    if (r.packageName?.toString() == pkg) roots.add(r)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (roots.isEmpty()) {
+            try {
+                val r = service.rootInActiveWindow
+                if (r != null && r.packageName?.toString() == pkg) roots.add(r)
+            } catch (_: Exception) {
+            }
+        }
+        return roots
+    }
+
+    // ---------------------------------------------------------------------
+    // 调试：抓取当前所有窗口的节点树
+    // ---------------------------------------------------------------------
+
+    fun dumpActiveWindow(service: AccessibilityService): String {
+        val sb = StringBuilder()
+        val entries = ArrayList<Pair<String, AccessibilityNodeInfo>>()
+        try {
+            val wins = service.windows
+            if (wins != null) {
+                for (w in wins) {
+                    val r = w.root ?: continue
+                    val pkg = r.packageName?.toString() ?: "?"
+                    entries.add("$pkg / ${windowTypeName(w.type)}" to r)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        if (entries.isEmpty()) {
+            try {
+                val r = service.rootInActiveWindow
+                if (r != null) entries.add("${r.packageName ?: "?"} / ACTIVE" to r)
+            } catch (_: Exception) {
+            }
+        }
+        if (entries.isEmpty()) return "（没有可读取的窗口节点，请确认目标页面已在前台）"
+        for ((label, root) in entries) {
+            sb.append("=== window: ").append(label).append(" ===\n")
+            val counter = intArrayOf(0)
+            dumpNode(root, 0, sb, counter)
+        }
+        return sb.toString()
+    }
+
+    private fun dumpNode(node: AccessibilityNodeInfo, depth: Int, sb: StringBuilder, counter: IntArray) {
+        if (counter[0] >= 400 || depth > 20) return
+        counter[0]++
+        val indent = "  ".repeat(depth)
+        val b = Rect()
+        node.getBoundsInScreen(b)
+        val cls = node.className?.toString()?.substringAfterLast('.') ?: "?"
+        val text = node.text?.toString()?.replace("\n", "\\n") ?: ""
+        val desc = node.contentDescription?.toString()?.replace("\n", "\\n") ?: ""
+        sb.append(indent).append(cls)
+        if (text.isNotEmpty()) sb.append(" text=\"").append(text).append("\"")
+        if (desc.isNotEmpty()) sb.append(" desc=\"").append(desc).append("\"")
+        if (node.isClickable) sb.append(" clickable")
+        if (node.isVisibleToUser) sb.append(" visible")
+        sb.append(" [").append(b.left).append(",").append(b.top).append("-")
+            .append(b.right).append(",").append(b.bottom).append("]\n")
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            dumpNode(child, depth + 1, sb, counter)
+        }
+    }
+
+    private fun windowTypeName(type: Int): String = when (type) {
+        AccessibilityWindowInfo.TYPE_APPLICATION -> "APP"
+        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "IME"
+        AccessibilityWindowInfo.TYPE_SYSTEM -> "SYSTEM"
+        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "OVERLAY"
+        else -> "OTHER($type)"
+    }
+}

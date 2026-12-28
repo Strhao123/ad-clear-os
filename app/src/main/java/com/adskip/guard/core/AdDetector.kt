@@ -72,26 +72,91 @@ object AdDetector {
     }
 
     private fun isAdMarker(text: String): Boolean {
-        val t = text.lowercase()
+        val t = text.trim().lowercase()
+        if (t.isEmpty()) return false
         if (t == "ad" || t == "ads" || t == "广告" || t == "廣告") return true
-        return AD_MARKER_WORDS.any { t.contains(it) }
+        // 广告标识只认短标签：长句里恰好含“广告”二字（如“小程序跳过广告设置”）不能当广告标识，
+        // 否则整页的「关闭 / × / 纯倒计时」弱候选都会被它带偏
+        return AD_MARKER_WORDS.any { w ->
+            if (w.all { it.code < 128 }) {
+                t.length <= 24 && containsAsciiWord(t, w)
+            } else {
+                t.length <= 6 && t.contains(w)
+            }
+        }
     }
 
+    /** 去掉空白后比较；标点/符号统一当作分隔符 */
+    private val WHITESPACE = Regex("\\s+")
+    private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
+    private val COUNTDOWN_TOKEN = Regex("^(?:\\d{1,2}(?:\\.\\d)?)(?:s|秒)?$")
+    private val AD_LABEL_TOKENS = setOf("广告", "廣告", "此广告", "本广告", "该广告", "ad", "ads")
+
     /**
-     * “跳过”词匹配：
-     *  - 中文词（跳过/关闭广告…）用包含匹配；
-     *  - 纯 ASCII 词（skip 等）必须按整词匹配，避免 skipping / skipper / 普通英文单词里的 skip 子串误判。
+     * “跳过”按钮标签校验：只接受“纯跳过标签”，不接受长句里带“跳过”二字。
+     * 例：跳过 / 跳过5 / 跳过5秒 / 5秒跳过 / 5s 跳过 / 跳过广告 / 跳过开屏广告 / Skip / Skip Ad → true
+     *     小程序跳过广告设置 / 搜索, 小程序跳过广告设置 / 已跳过本章 → false
+     * 长句误判曾导致小红书搜索页的搜索词被当成跳过按钮反复乱点。
      */
-    private fun hasSkipWord(text: String, skipWords: List<String>): Boolean {
-        val lower = text.lowercase()
+    private fun isSkipLabel(text: String, skipWords: List<String>): Boolean {
+        val compact = text.trim().lowercase().replace(WHITESPACE, "")
+        if (compact.isEmpty() || compact.length > 14) return false
         for (w in skipWords) {
-            if (w.isNotEmpty() && w.all { it.code < 128 }) {
-                if (containsAsciiWord(lower, w)) return true
-            } else if (lower.contains(w)) {
-                return true
+            val kw = w.trim().lowercase().replace(WHITESPACE, "")
+            if (kw.isEmpty()) continue
+            var from = 0
+            while (true) {
+                val idx = compact.indexOf(kw, from)
+                if (idx < 0) break
+                val before = compact.substring(0, idx)
+                val after = compact.substring(idx + kw.length)
+                if (isLabelFiller(before) && isLabelFiller(after)) return true
+                from = idx + 1
             }
         }
         return false
+    }
+
+    /** 跳过词前后允许出现的填充：倒计时、广告类词（可粘连），如「5」「5秒」「广告」「广告5」「5秒广告」 */
+    private fun isLabelFiller(part: String): Boolean {
+        if (part.isEmpty()) return true
+        for (tok in part.split(NON_WORD)) {
+            if (tok.isEmpty()) continue
+            if (COUNTDOWN_TOKEN.matches(tok) || AD_LABEL_TOKENS.contains(tok)) continue
+            var ok = false
+            for (ad in AD_LABEL_TOKENS) {
+                if (tok.startsWith(ad) && COUNTDOWN_TOKEN.matches(tok.substring(ad.length))) {
+                    ok = true
+                    break
+                }
+                if (tok.endsWith(ad) && COUNTDOWN_TOKEN.matches(tok.substring(0, tok.length - ad.length))) {
+                    ok = true
+                    break
+                }
+            }
+            if (!ok) return false
+        }
+        return true
+    }
+
+    /** 跳过标签判定：节点文字与描述分别校验，避免“文字是跳过、描述另有说明”时被合并串连误伤 */
+    private fun nodeSkipLabel(node: AccessibilityNodeInfo, combined: String, skipWords: List<String>): Boolean {
+        val raw = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        return isSkipLabel(raw, skipWords) || isSkipLabel(desc, skipWords) || isSkipLabel(combined, skipWords)
+    }
+
+    private fun nodeCountdown(node: AccessibilityNodeInfo, combined: String): Boolean {
+        if (COUNTDOWN.matches(combined)) return true
+        val raw = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        return COUNTDOWN.matches(raw) || COUNTDOWN.matches(desc)
+    }
+
+    private fun nodeAdMarker(node: AccessibilityNodeInfo, combined: String): Boolean {
+        val raw = node.text?.toString()?.trim().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim().orEmpty()
+        return isAdMarker(combined) || isAdMarker(raw) || isAdMarker(desc)
     }
 
     private fun containsAsciiWord(lower: String, word: String): Boolean {
@@ -157,12 +222,12 @@ object AdDetector {
             }
             if (visible) visibleCount++
             val text = nodeText(node)
-            if (text.isNotEmpty() && isAdMarker(text)) markerAny = true
+            if (nodeAdMarker(node, text)) markerAny = true
 
             if (visible && text.isNotEmpty() && text.length <= 16) {
                 val lower = text.lowercase()
-                val hasSkipWord = hasSkipWord(text, skipWords)
-                val isCountdown = COUNTDOWN.matches(text)
+                val hasSkipWord = nodeSkipLabel(node, text, skipWords)
+                val isCountdown = nodeCountdown(node, text)
                 val isCloseText = CLOSE_TEXTS.any { lower == it }
                 val isCloseOnly = markerAny && isCloseText
 
@@ -206,8 +271,8 @@ object AdDetector {
                 val text = nodeText(item.node)
                 if (text.isEmpty() || text.length > 16) continue
                 val lower = text.lowercase()
-                val hasSkipWord = hasSkipWord(text, skipWords)
-                val isCountdown = COUNTDOWN.matches(text)
+                val hasSkipWord = nodeSkipLabel(item.node, text, skipWords)
+                val isCountdown = nodeCountdown(item.node, text)
                 val isCloseOnly = CLOSE_TEXTS.any { lower == it }
                 if (!hasSkipWord && !isCountdown && !isCloseOnly) continue
                 val ev = evaluate(

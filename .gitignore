@@ -23,6 +23,7 @@ keystore/
 dist/*
 !dist/AdSkipGuard-v1.0.0.apk
 !dist/AdSkipGuard-v1.1.0.apk
+!dist/AdSkipGuard-v1.1.1.apk
 /*.apk
 
 # 设计稿与内部文档（仅保留 README）

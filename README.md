@@ -8,10 +8,10 @@
 
 ## 📥 立即下载
 
-### 👉 [**点此下载 AdSkipGuard v1.1.0（APK）**](https://github.com/Strhao123/ad-clear-os/raw/main/dist/AdSkipGuard-v1.1.0.apk)
+### 👉 [**点此下载 AdSkipGuard v1.1.1（APK）**](https://github.com/Strhao123/ad-clear-os/raw/main/dist/AdSkipGuard-v1.1.1.apk)
 
 - 下载后在手机上点击安装即可，不需要电脑、不需要写代码。
-- 如果直接点击无法下载，打开 [安装包所在页面](https://github.com/Strhao123/ad-clear-os/blob/main/dist/AdSkipGuard-v1.1.0.apk)，点右上角的 **Download（下载）** 按钮。
+- 如果直接点击无法下载，打开 [安装包所在页面](https://github.com/Strhao123/ad-clear-os/blob/main/dist/AdSkipGuard-v1.1.1.apk)，点右上角的 **Download（下载）** 按钮。
 - 首次安装时，系统可能提示「未知来源应用」或「安全风险」，选择 **继续安装 / 允许来自此来源** 即可（这是因为应用不是从手机自带应用商店下载的，属于正常提示）。
 
 ## 它能做什么
@@ -117,6 +117,7 @@ AdSkipGuard 自身不会出现在最近任务列表里，不用担心被「上�
 
 ## 更新日志
 
+- **v1.1.1**：修复在含“跳过”字样的普通文字上误点的问题（如小红书搜索词「小程序跳过广告设置」会被当成跳过按钮反复点击）。现在只认「跳过 / 跳过5秒 / 跳过广告」这类纯按钮标签，长句不再命中。
 - **v1.1.0**：新增「跳过小程序启动广告」——自动跳过微信小程序打开时的全屏封面广告（首页新增独立开关，需 Android 11 及以上）。
 - **v1.0.0**：正式版。新增首页总开关全链路联动、常驻通知保活、误点保护与返回。
 

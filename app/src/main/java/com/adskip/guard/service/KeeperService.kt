@@ -73,8 +73,13 @@ class KeeperService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // 权限补授后需要重新提交，否则系统不会补发被丢掉的常驻通知
-        if (postForeground()) running = true
+        // 权限补授后需要重新提交，否则系统不会补发被丢掉的常驻通知；
+        // 若此刻仍无法进入前台，直接停掉自己，避免留下没有前台通知的“伪保活”服务
+        if (!postForeground()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        running = true
         if (intent?.action == ACTION_PING) {
             val now = android.os.SystemClock.elapsedRealtime()
             if (now - lastDiagAt < DIAG_INTERVAL_MS) return START_STICKY

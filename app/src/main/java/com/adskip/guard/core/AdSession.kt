@@ -2,7 +2,12 @@ package com.adskip.guard.core
 
 /**
  * 单次“应用进入前台”的会话状态。
- * 一轮会话 = 某个包名进入前台后 [windowMs] 毫秒内的时间窗口，期间持续寻找跳过控件。
+ * 一轮会话 = 某个包名进入前台后 [windowMs] 毫秒内时间窗口，期间持续寻找跳过控件。
+ *
+ * 并发说明：状态会被主线程（start/reset/点击回调）与扫描线程（只读快照 + 少量写入）访问。
+ * 为避免旧会话的异步结果污染新会话，会话带一个单调递增的 [generation] 代次令牌：
+ * 所有异步任务（扫描、延迟点击、复检）在启动时捕获当时的 generation，回来时若不一致直接作废。
+ * 字段各自 @Volatile 只保证可见性，复合状态的一致性由调用方“主线程串行修改 + 代次校验”保证。
  */
 class AdSession {
     @Volatile
@@ -37,7 +42,17 @@ class AdSession {
     @Volatile
     var extended: Boolean = false
 
+    /** 本轮是否已经计入一次跳过统计（复验重试不重复计数） */
+    @Volatile
+    var skipRecorded: Boolean = false
+
+    /** 会话代次：每次 start/reset 自增，用来作废旧会话残留的异步回调 */
+    @Volatile
+    var generation: Int = 0
+
     fun start(pkg: String, now: Long, windowMs: Long) {
+        // 先自增代次，让旧会话在途的扫描/延迟点击立刻失效，再覆盖其余字段
+        generation++
         ownerPkg = pkg
         startedAt = now
         adSeenAt = 0L
@@ -46,10 +61,12 @@ class AdSession {
         rolledBack = false
         skipped = false
         extended = false
+        skipRecorded = false
         this.windowMs = windowMs
     }
 
     fun reset() {
+        generation++
         ownerPkg = null
         startedAt = 0L
         adSeenAt = 0L
@@ -58,11 +75,13 @@ class AdSession {
         rolledBack = false
         skipped = false
         extended = false
+        skipRecorded = false
     }
 
     /**
-     * 广告出现较晚的 App（如 B 站冷启动 7~10 秒才出跳过按钮）：
-     * 本轮已经看到广告痕迹（广告标识/候选）但还没跳过时，把窗口延长到“至少还剩 minRemainingMs”，
+     * 广告出现较晚的 App（如 B 站冷启动 7~10 秒才出跳过按钮），或冷启动节点扫描很慢、
+     * 8 秒窗口几乎全耗在跨进程遍历上的 App（如百度网盘）：
+     * 本轮已经看到广告痕迹 / 扫描耗时明显但还没跳过时，把窗口延长到“至少还剩 minRemainingMs”，
      * 总时长不超过 maxTotalMs。每轮只延长一次，返回是否发生了延长。
      */
     fun extendForLateAd(now: Long, minRemainingMs: Long, maxTotalMs: Long): Boolean {
@@ -78,4 +97,10 @@ class AdSession {
 
     fun isActive(now: Long): Boolean =
         ownerPkg != null && now - startedAt <= windowMs
+
+    /** 延迟点击的宽限期：扫描/等待期间窗口刚好过期时，仍允许把已命中的一次点击完成 */
+    fun canClickAt(now: Long, graceMs: Long): Boolean {
+        if (ownerPkg == null) return false
+        return now - startedAt <= windowMs + graceMs
+    }
 }

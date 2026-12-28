@@ -12,8 +12,11 @@ import java.util.concurrent.Executors
  * 极简内存日志：环形缓冲，最多保留 [MAX] 条。
  * 同时做两件事：
  *  - 输出到 logcat（tag = AdSkipGuard），便于 `adb logcat -s AdSkipGuard` 抓取；
- *  - 追加写入应用外部文件目录 adskip.log（/sdcard/Android/data/com.adskip.guard/files/adskip.log），
+ *  - 追加写入应用专属外部文件目录 adskip.log（/sdcard/Android/data/com.adskip.guard/files/adskip.log），
  *    部分国产 ROM 会过滤第三方应用 logcat，文件是最稳的调试通道，可用 `adb pull` 或文件管理器取。
+ *
+ * 隐私边界：抓取到的“当前窗口节点树”（可能包含其它 App 的界面文字）只进内存缓冲 + logcat，
+ * 默认不落盘（见 [memI]）；只有用户主动点“分享日志”才会把内存日志带出去。
  */
 object Logs {
     private const val MAX = 400
@@ -45,27 +48,38 @@ object Logs {
         }
     }
 
-    @Synchronized
-    fun add(level: String, msg: String) {
+    /**
+     * 写入一条日志。[persist] 为 false 时只进内存缓冲与 logcat，不写磁盘（用于节点树抓取等
+     * 可能包含其它 App 界面文字的调试信息）。
+     * 锁内只做缓冲与入队；logcat 输出放到锁外，避免持锁期间被 logcat 拖慢其它线程。
+     */
+    fun add(level: String, msg: String, persist: Boolean = true) {
         // 单条超长消息（如整棵节点树）截断，避免一条日志就占掉几十 KB
         val clipped = if (msg.length > MAX_MSG_CHARS) msg.substring(0, MAX_MSG_CHARS) + "\n...[已截断]" else msg
-        val line = "${fmt.format(Date())} [$level] $clipped"
-        buffer.addLast(line)
-        while (buffer.size > MAX) buffer.removeFirst()
-        try {
-            Log.println(Log.INFO, TAG, "[$level] $clipped")
-        } catch (_: Throwable) {
-        }
-        val fileLine = "${fileFmt.format(Date())} [$level] $clipped\n"
-        try {
-            val f = logFile ?: return
-            writer.execute {
+        val now = Date()
+        synchronized(this) {
+            val line = "${fmt.format(now)} [$level] $clipped"
+            buffer.addLast(line)
+            while (buffer.size > MAX) buffer.removeFirst()
+            if (persist) {
+                val fileLine = "${fileFmt.format(now)} [$level] $clipped\n"
                 try {
-                    rotateIfNeeded(f)
-                    f.appendText(fileLine, Charsets.UTF_8)
+                    val f = logFile
+                    if (f != null) {
+                        writer.execute {
+                            try {
+                                rotateIfNeeded(f)
+                                f.appendText(fileLine, Charsets.UTF_8)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
                 } catch (_: Throwable) {
                 }
             }
+        }
+        try {
+            Log.println(Log.INFO, TAG, "[$level] $clipped")
         } catch (_: Throwable) {
         }
     }
@@ -85,8 +99,23 @@ object Logs {
     fun s(msg: String) = add("OK", msg)
     fun w(msg: String) = add("W", msg)
 
+    /** 只在内存 + logcat 输出的信息级日志：不落盘（用于抓取节点树等含敏感界面文字的内容） */
+    fun memI(msg: String) = add("I", msg, persist = false)
+    fun memW(msg: String) = add("W", msg, persist = false)
+
     @Synchronized
     fun text(): String = buffer.joinToString("\n")
+
+    /** 只取尾部 [limitChars] 个字符（尽量从完整行开始），供界面展示，避免把整份大日志塞进 TextView */
+    @Synchronized
+    fun tailText(limitChars: Int): String {
+        if (limitChars <= 0) return ""
+        val all = buffer.joinToString("\n")
+        if (all.length <= limitChars) return all
+        val cut = all.length - limitChars
+        val nl = all.indexOf('\n', cut)
+        return if (nl >= 0 && nl < all.length - 1) all.substring(nl + 1) else all.substring(cut)
+    }
 
     @Synchronized
     fun clear() {

@@ -40,6 +40,18 @@ class AdSkipService : AccessibilityService() {
     private var lastNoteLoggedAt = 0L
     @Volatile
     private var pendingClick = false
+    /** 当前挂起点击所属的会话代次；旧会话回调不得清除新会话的 pendingClick */
+    @Volatile
+    private var pendingClickGen = -1
+    /** 服务是否处于已连接（已绑定无障碍）状态；解绑后残留在途任务一律不得点击 */
+    @Volatile
+    private var connected = false
+    /** 上一次扫描耗时（扫描线程写，轮询线程读，用于慢扫描后的退避） */
+    @Volatile
+    private var lastScanCostMs = 0L
+    /** 慢扫描后的短暂退避截止时间：给冷启动 App 的主线程留出渲染时间 */
+    @Volatile
+    private var nextScanNotBefore = 0L
 
     // ---- 微信小程序封面广告（截屏识别）状态 ----
     /** 探测轮次令牌：每次开始 / 结束都自增，用来作废上一轮还在路上的截图回调 */
@@ -58,6 +70,7 @@ class AdSkipService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         rules = RuleStore.get(this)
+        connected = true
         // 服务（重新）连接时清空上一次的前台记录：连接后第一件事如果是用户拉起/切到某个 App，
         // 也能正常触发一次“进入前台”会话（不依赖此前是否残留同包名记录）
         lastPkg = null
@@ -65,8 +78,11 @@ class AdSkipService : AccessibilityService() {
         // 重连时必须复位点击中标记：onUnbind 会 removeCallbacksAndMessages，挂起的点击回调被清掉后
         // 没人再把它置回 false，否则重连后 pendingClick 永远为 true，服务再也不点任何控件
         pendingClick = false
+        pendingClickGen = -1
         lastScanAt = 0L
         lastNoteLoggedAt = 0L
+        lastScanCostMs = 0L
+        nextScanNotBefore = 0L
         resetMiniAdState()
         // 无障碍已连上且总开关打开：拉起同进程的常驻前台服务，抬高优先级降低被清理概率
         if (rules.current.enabled) KeeperService.start(this)
@@ -74,12 +90,23 @@ class AdSkipService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        // 系统要求中断反馈（例如被其它服务临时打断）：停止当前会话相关的所有在途工作，避免误点
+        session.reset()
+        pendingClick = false
+        pendingClickGen = -1
+        handler.removeCallbacks(pollRunnable)
+        resetMiniAdState()
         Logs.w("无障碍服务被中断")
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         if (instance === this) instance = null
+        // 解绑后扫描线程里可能还有正在跑的 tryHandle，回来后不能对已切走的界面执行点击：
+        // connected=false + session.reset()（代次自增）双保险，旧任务的结果全部作废
+        connected = false
+        session.reset()
         pendingClick = false
+        pendingClickGen = -1
         resetMiniAdState()
         handler.removeCallbacksAndMessages(null)
         // 无障碍被关闭/解绑：常驻通知没有意义了，顺手停掉
@@ -90,6 +117,10 @@ class AdSkipService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        connected = false
+        session.reset()
+        pendingClick = false
+        pendingClickGen = -1
         resetMiniAdState()
         handler.removeCallbacksAndMessages(null)
         scanExecutor.shutdownNow()
@@ -136,22 +167,23 @@ class AdSkipService : AccessibilityService() {
 
     private fun onForegroundChanged(pkg: String, cls: String) {
         val now = SystemClock.uptimeMillis()
-        // 切到别的 App 时，正在进行的“小程序封面广告”探测立即作废
-        if (pkg != WECHAT_PKG) cancelMiniAdProbe()
-        // 忽略非“桌面可启动应用”的瞬态窗口（如 com.vivo.systemuiplugin、锁屏/系统插件）：
-        // 它们会短暂出现在前台，但不是真正的应用切换，不能用来开会话或触发误跳转回退
-        if (!InstalledApps.isLaunchable(this, pkg)) {
-            // 系统桌面（默认 HOME）是“离开当前 App”的明确信号：桌面一般没有 LAUNCHER 入口、isLaunchable
-            // 判断不到，之前这里直接 return 会让 lastPkg 停留在上一个 App，导致“回桌面 → 再点开同一个 App”
-            // 永远不触发新一轮会话（B 站 / 百度地图等“有时候跳过失效”的根因之一）。
-            if (InstalledApps.isHome(this, pkg)) {
-                lastPkg = null
-                handler.removeCallbacks(pollRunnable)
-                session.reset()
-                Logs.i("回到桌面，前台记录已重置")
-            }
+        // 桌面判定必须放在 isLaunchable 之前：第三方桌面自带 LAUNCHER 入口，若先判 isLaunchable
+        // 会把它当普通 App 开 8 秒会话并扫描桌面，而不是触发“回到桌面”的重置逻辑。
+        if (InstalledApps.isHome(this, pkg)) {
+            if (pkg != WECHAT_PKG) cancelMiniAdProbe()
+            lastPkg = null
+            handler.removeCallbacks(pollRunnable)
+            session.reset()
+            resetPendingClick()
+            Logs.i("回到桌面，前台记录已重置")
             return
         }
+        // 忽略非“桌面可启动应用”的瞬态窗口（如 com.vivo.systemuiplugin、锁屏/系统插件、音量条等）：
+        // 它们会短暂出现在前台，但不是真正的应用切换，不能用来开会话或触发误跳转回退；
+        // 也不能因为它们取消正在进行的“小程序封面广告”探测（否则弹一次通知/音量条就会打断）。
+        if (!InstalledApps.isLaunchable(this, pkg)) return
+        // 确认切到了另一个真正的 App：正在进行的“小程序封面广告”探测立即作废
+        if (pkg != WECHAT_PKG) cancelMiniAdProbe()
         val prev = lastPkg
         lastPkg = pkg
         if (!::rules.isInitialized) return
@@ -159,6 +191,7 @@ class AdSkipService : AccessibilityService() {
         if (!c.enabled) {
             handler.removeCallbacks(pollRunnable)
             session.reset()
+            resetPendingClick()
             cancelMiniAdProbe()
             // 总开关已关：常驻通知也没有存在意义，顺手收掉
             KeeperService.stop(this)
@@ -187,12 +220,14 @@ class AdSkipService : AccessibilityService() {
         if (c.excludePackages.contains(pkg) || !rules.isEnabledFor(pkg)) {
             handler.removeCallbacks(pollRunnable)
             session.reset()
+            resetPendingClick()
             return
         }
 
         // 3) 开启新会话：窗口时长内持续寻找跳过控件
         handler.removeCallbacks(pollRunnable)
         session.start(pkg, now, c.adWindowMs)
+        nextScanNotBefore = 0L
         Logs.i("进入前台: $pkg / $cls，会话 ${c.adWindowMs}ms")
 
         // 轮询兜底 + 快速响应：会话窗口内每 POLL_INTERVAL_MS 主动扫描一次节点树，
@@ -206,12 +241,14 @@ class AdSkipService : AccessibilityService() {
         override fun run() {
             val pkg = session.ownerPkg ?: return
             val now = SystemClock.uptimeMillis()
-            if (!rules.current.enabled) { session.reset(); return }
+            if (!rules.current.enabled) { session.reset(); resetPendingClick(); return }
             if (!session.isActive(now)) return
             // 跳过成功后保留一小段“复验期”：期间继续扫描，确认广告真的没了
             if (session.skipped && now - session.lastClickAt > VERIFY_WINDOW_MS) return
             requestScan()
-            handler.postDelayed(this, POLL_INTERVAL_MS)
+            // 慢扫描后略作退避：冷启动 App 的主线程同时在忙，连续跨进程遍历会互相拖慢
+            val backoff = lastScanCostMs.coerceIn(0L, MAX_POLL_BACKOFF_MS)
+            handler.postDelayed(this, POLL_INTERVAL_MS + backoff)
         }
     }
 
@@ -227,14 +264,19 @@ class AdSkipService : AccessibilityService() {
      *  poll 每 100ms 都会再投递一个任务，队列会堆几十个并连续补跑。 */
     private fun requestScan() {
         if (!scanQueued.compareAndSet(false, true)) return
+        // 捕获发起时的会话代次：任务真正执行时若会话已切换/重置，直接作废
+        val gen = session.generation
         try {
             scanExecutor.execute {
                 try {
+                    if (!connected) return@execute
+                    if (session.generation != gen) return@execute
                     val pkg = session.ownerPkg ?: return@execute
                     val now = SystemClock.uptimeMillis()
+                    if (now < nextScanNotBefore) return@execute
                     if (!session.isActive(now)) return@execute
                     if (session.skipped && now - session.lastClickAt > VERIFY_WINDOW_MS) return@execute
-                    if (::rules.isInitialized && rules.isEnabledFor(pkg)) tryHandle(pkg, now)
+                    if (::rules.isInitialized && rules.isEnabledFor(pkg)) tryHandle(pkg, now, gen)
                 } catch (t: Throwable) {
                     Logs.w("扫描异常: ${t.message}")
                 } finally {
@@ -251,8 +293,9 @@ class AdSkipService : AccessibilityService() {
     // 识别 → 延迟 → 点击（带冷却、尝试上限）
     // ---------------------------------------------------------------------
 
-    private fun tryHandle(pkg: String, now: Long) {
+    private fun tryHandle(pkg: String, now: Long, gen: Int) {
         val c = rules.current
+        if (session.generation != gen) return
         if (!session.isActive(now)) return
         if (pendingClick) return
         if (session.attempts >= c.maxAttempts) return
@@ -263,15 +306,25 @@ class AdSkipService : AccessibilityService() {
         val scanStart = SystemClock.uptimeMillis()
         val scanned = AdDetector.scan(this, pkg)
         val scanCost = SystemClock.uptimeMillis() - scanStart
+        lastScanCostMs = scanCost
+        // 扫描期间会话可能已被切换/重置/解绑：本次扫描结果一律作废
+        if (!connected || session.generation != gen || session.ownerPkg != pkg) return
+        val tNow = SystemClock.uptimeMillis()
         val hit = scanned.hit
         if (hit == null) {
-            // 广告出现较晚的 App（如 B 站冷启动 7~10 秒才出跳过按钮）：
-            // 开屏前几秒已经看到广告痕迹（广告标识/候选）但本轮窗口快到头时，把窗口延长一次
-            if (scanned.note.isNotEmpty() &&
-                now - session.startedAt <= LATE_AD_EVIDENCE_WINDOW_MS &&
-                session.extendForLateAd(now, LATE_AD_EXTEND_MS, LATE_AD_MAX_TOTAL_MS)
-            ) {
-                Logs.i("看到广告痕迹，本轮会话延长至 ${session.windowMs}ms: $pkg")
+            if (scanCost >= SLOW_SCAN_MS) {
+                // 给目标 App 主线程留一点喘息时间，避免连续 IPC 遍历拖慢它的冷启动渲染
+                nextScanNotBefore = tNow + (scanCost / 4).coerceIn(50L, MAX_SLOW_SCAN_BACKOFF_MS)
+            }
+            // 窗口快到头还没命中时延长一次，覆盖两类“来不及”的情况：
+            //  1) 广告出现较晚（如 B 站冷启动 7~10 秒才出跳过按钮）——已看到广告痕迹/候选；
+            //  2) 冷启动节点扫描很慢，8 秒窗口大半耗在跨进程遍历上（如百度网盘单次 1~3 秒）——扫描耗时明显。
+            val elapsedStart = now - session.startedAt
+            val nearEnd = elapsedStart >= session.windowMs - EXTEND_TRIGGER_BEFORE_END_MS
+            val evidence = scanned.note.isNotEmpty() || scanCost >= SLOW_SCAN_MS
+            if (nearEnd && evidence && session.extendForLateAd(tNow, LATE_AD_EXTEND_MS, LATE_AD_MAX_TOTAL_MS)) {
+                val why = if (scanned.note.isNotEmpty()) "看到广告痕迹" else "节点扫描耗时较长(${scanCost}ms)"
+                Logs.i("${why}，本轮会话延长至 ${session.windowMs}ms: $pkg")
             }
             // 没命中时把扫描概况（取到几个窗口/多少节点/耗时）与最像跳过按钮的候选写进日志，便于适配调试（限频避免刷屏）
             val logNow = SystemClock.uptimeMillis()
@@ -289,58 +342,137 @@ class AdSkipService : AccessibilityService() {
         //    页面上的其它“×/关闭”会被连着点 2~3 次，这就是“没广告却连续点”的主要来源。
         if (session.skipped) {
             if (!hit.hasSkipWord && !hit.countdownButton) return
+            if (session.generation != gen) return
             session.skipped = false
             Logs.i("复验: $pkg 仍存在跳过控件'${hit.text}'，继续尝试跳过")
         }
         // 明确的“跳过”文字按钮、或带广告标识的倒计时按钮才算“看到了广告”，用于误跳转回退判定；
         // 其它弱命中（关闭/×等）不写入 adSeenAt，避免假命中后用户自己切 App 也被误拉回
-        if (hit.hasSkipWord || hit.countdownButton) session.adSeenAt = SystemClock.uptimeMillis()
+        if (session.generation != gen) return
+        if (hit.hasSkipWord || hit.countdownButton) session.adSeenAt = tNow
         pendingClick = true
+        pendingClickGen = gen
         Logs.i("命中: $pkg text='${hit.text}' score=${hit.score} (${scanned.debug}) cost=${scanCost}ms 准备点击")
 
         // 等一小段延迟再点击（延迟可调，0 最快）。延迟很短时命中节点就是刚拿到的，直接点，
         // 不再多扫一遍——冷启动时广告 App 的无障碍查询可能阻塞几百毫秒，复检会把点击明显推后。
         val useRescan = c.skipDelayMs > FAST_CLICK_NO_RESCAN_MS
-        handler.postDelayed({
+        handler.postDelayed({ revalidateAndClick(pkg, gen, hit, useRescan) }, c.skipDelayMs)
+    }
+
+    /** 只释放属于 [gen] 的挂起点击标记，避免旧会话回调清掉新会话的 pendingClick */
+    private fun clearPending(gen: Int) {
+        if (pendingClickGen == gen) {
             pendingClick = false
-            val t = SystemClock.uptimeMillis()
-            if (session.ownerPkg != pkg || !session.isActive(t)) return@postDelayed
-            // 延迟点击期间用户可能刚刚关掉总开关 / 停用该应用：以点击那一刻的最新配置为准
-            if (!rules.isEnabledFor(pkg)) return@postDelayed
-            if (session.attempts >= rules.current.maxAttempts) return@postDelayed
+            pendingClickGen = -1
+        }
+    }
 
-            val again = if (useRescan) {
-                val rescanned = AdDetector.scan(this, pkg).hit
-                if (rescanned == null) {
-                    Logs.i("复检未命中，放弃本次点击: $pkg")
-                    return@postDelayed
+    /** 无条件清空挂起点击标记（会话被主线程重置时调用） */
+    private fun resetPendingClick() {
+        pendingClick = false
+        pendingClickGen = -1
+    }
+
+    /** 点击前状态校验：服务仍连接、会话代次未变、仍在窗口+宽限期内、总开关/该应用仍启用 */
+    private fun isClickStateValid(pkg: String, gen: Int, now: Long): Boolean {
+        if (!connected) return false
+        if (session.generation != gen || session.ownerPkg != pkg) return false
+        if (!session.canClickAt(now, HIT_CLICK_GRACE_MS)) return false
+        return rules.isEnabledFor(pkg)
+    }
+
+    /**
+     * 延迟到期后的点击流程。需要复检时把重新扫描放到扫描线程执行，
+     * 绝不在主线程遍历节点树（否则命中后的冷启动界面会卡主线程数百毫秒到数秒）。
+     */
+    private fun revalidateAndClick(pkg: String, gen: Int, hit: AdDetector.Hit, useRescan: Boolean) {
+        val t = SystemClock.uptimeMillis()
+        if (!isClickStateValid(pkg, gen, t)) { clearPending(gen); return }
+        if (session.attempts >= rules.current.maxAttempts) { clearPending(gen); return }
+        if (!useRescan) {
+            finishClick(pkg, gen, hit, t)
+            return
+        }
+        try {
+            scanExecutor.execute {
+                var again: AdDetector.Hit? = null
+                var valid = false
+                try {
+                    val now2 = SystemClock.uptimeMillis()
+                    if (isClickStateValid(pkg, gen, now2)) {
+                        valid = true
+                        again = AdDetector.scan(this, pkg).hit
+                    }
+                } catch (t: Throwable) {
+                    Logs.w("复检异常: ${t.message}")
                 }
-                rescanned
-            } else {
-                hit
+                handler.post {
+                    if (!valid) { clearPending(gen); return@post }
+                    if (again == null) {
+                        if (isClickStateValid(pkg, gen, SystemClock.uptimeMillis())) {
+                            Logs.i("复检未命中，放弃本次点击: $pkg")
+                        }
+                        clearPending(gen)
+                        return@post
+                    }
+                    finishClick(pkg, gen, again, SystemClock.uptimeMillis())
+                }
             }
-            // 复检/等延迟期间可能已经点过一次跳过：仍然只允许“跳过”文字按钮 / 倒计时按钮继续
-            if (session.skipped) {
-                if (!again.hasSkipWord && !again.countdownButton) return@postDelayed
-                session.skipped = false
-            }
-            session.attempts++
-            session.lastClickAt = t
+        } catch (t: Throwable) {
+            clearPending(gen)
+            Logs.w("提交复检任务失败: ${t.message}")
+        }
+    }
 
-            val target = again.clickableNode
-            val clicked = target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            if (clicked) {
-                session.skipped = true
-                StatsStore.recordSkip(this, pkg)
-                Logs.s("点击跳过: $pkg text='${again.text}' score=${again.score} 第${session.attempts}次")
-            } else if (tap(again.bounds.centerX(), again.bounds.centerY())) {
-                session.skipped = true
-                StatsStore.recordSkip(this, pkg)
-                Logs.s("手势点击跳过: $pkg text='${again.text}' score=${again.score} 第${session.attempts}次")
-            } else {
-                Logs.w("点击失败: $pkg text='${again.text}'")
+    /** 在主线程执行最终点击（节点可用性校验 + ACTION_CLICK + 坐标兜底 + 统计） */
+    private fun finishClick(pkg: String, gen: Int, hit: AdDetector.Hit?, t: Long) {
+        if (hit == null) { clearPending(gen); return }
+        if (!isClickStateValid(pkg, gen, t)) { clearPending(gen); return }
+        if (session.attempts >= rules.current.maxAttempts) { clearPending(gen); return }
+        // 复检/等延迟期间可能已经点过一次跳过：仍然只允许“跳过”文字按钮 / 倒计时按钮继续
+        if (session.skipped) {
+            if (!hit.hasSkipWord && !hit.countdownButton) { clearPending(gen); return }
+            session.skipped = false
+        }
+        clearPending(gen)
+        session.attempts++
+        session.lastClickAt = t
+
+        val target = hit.clickableNode
+        var clicked = false
+        if (target != null) {
+            // 等一下延迟期间页面可能已经切换/节点已失效：refresh() 是单次轻量校验，
+            // 失效则放弃本次（也不做坐标盲点），避免把点击落到新页面上
+            val alive = try { target.refresh() } catch (_: Throwable) { false }
+            if (!alive) {
+                Logs.i("目标节点已失效，放弃本次点击: $pkg")
+                return
             }
-        }, c.skipDelayMs)
+            clicked = try {
+                target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (clicked) {
+            onSkipClicked(pkg, hit, gesture = false)
+        } else if (tap(hit.bounds.centerX(), hit.bounds.centerY())) {
+            onSkipClicked(pkg, hit, gesture = true)
+        } else {
+            Logs.w("点击失败: $pkg text='${hit.text}'")
+        }
+    }
+
+    private fun onSkipClicked(pkg: String, hit: AdDetector.Hit, gesture: Boolean) {
+        session.skipped = true
+        // 同一会话内的复验重试只计一次跳过，避免“点一次记多次”
+        if (!session.skipRecorded) {
+            session.skipRecorded = true
+            StatsStore.recordSkip(this, pkg)
+        }
+        val how = if (gesture) "手势点击跳过" else "点击跳过"
+        Logs.s("$how: $pkg text='${hit.text}' score=${hit.score} 第${session.attempts}次")
     }
 
     // =====================================================================
@@ -452,26 +584,47 @@ class AdSkipService : AccessibilityService() {
                     } catch (t: Throwable) {
                         Logs.w("小程序广告检测截图解码异常: ${t.message}")
                     }
-                    miniShotInFlight = false
+                    // 只消耗属于当前探测轮次的回调：旧轮次的迟到回调不得改动新一轮的状态标志
                     if (token != miniToken || !miniProbing) {
                         bmp?.recycle()
                         return
                     }
-                    val d = resources.displayMetrics.density
-                    val hit = try {
-                        if (bmp != null) MiniAdDetector.detect(bmp, d) else null
-                    } catch (t: Throwable) {
-                        Logs.w("小程序广告检测分析异常: ${t.message}")
-                        null
+                    miniShotInFlight = false
+                    val shot = bmp
+                    if (shot == null) {
+                        // 解码失败不等于“广告已消失”：按截图失败处理，不能走 handleMiniShot 的成功复验分支
+                        onShotUnavailable(token, "截图解码为空")
+                        return
                     }
-                    bmp?.recycle()
-                    miniShotFailures = 0
-                    handleMiniShot(token, hit)
+                    // 位图拷贝（~8MB）与像素分析都放到扫描线程，避免在主线程制造掉帧
+                    val density = resources.displayMetrics.density
+                    try {
+                        scanExecutor.execute {
+                            val hit = try {
+                                MiniAdDetector.detect(shot, density)
+                            } catch (t: Throwable) {
+                                Logs.w("小程序广告检测分析异常: ${t.message}")
+                                null
+                            } finally {
+                                shot.recycle()
+                            }
+                            handler.post {
+                                if (token != miniToken || !miniProbing) return@post
+                                miniShotFailures = 0
+                                handleMiniShot(token, hit)
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        shot.recycle()
+                        Logs.w("提交小程序广告分析任务失败: ${t.message}")
+                        onShotUnavailable(token, "分析线程不可用")
+                    }
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    miniShotInFlight = false
+                    // 同上：先确认回调归属于当前探测轮次，再复位状态
                     if (token != miniToken || !miniProbing) return
+                    miniShotInFlight = false
                     // code=3（ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT）只是距上次截图太近，
                     // 多等一会儿再试即可，不算致命失败
                     if (errorCode == 3) {
@@ -491,6 +644,18 @@ class AdSkipService : AccessibilityService() {
             miniShotInFlight = false
             Logs.w("小程序广告检测发起截图异常: ${t.message}")
             endMiniProbe(token, "截图异常")
+        }
+    }
+
+    /** 本轮截图不可用（失败/解码为空）：重试或按上限结束，绝不当作“广告已消失” */
+    private fun onShotUnavailable(token: Int, reason: String) {
+        if (token != miniToken || !miniProbing) return
+        miniShotFailures++
+        Logs.w("小程序广告检测截图不可用：$reason (第${miniShotFailures}次)")
+        if (miniShotFailures >= MINI_MAX_SHOT_FAILURES) {
+            endMiniProbe(token, "截图不可用", log = true)
+        } else {
+            scheduleMiniProbe(token, MINI_PROBE_INTERVAL_MS)
         }
     }
 
@@ -531,8 +696,9 @@ class AdSkipService : AccessibilityService() {
         }
         miniTaps++
         miniLastTapAt = now
-        miniExpectGone = true
         val ok = tap(hit.x, hit.y)
+        // 只有手势真正派发成功才进入“等待消失复验”，派发失败时下一轮继续识别重试
+        miniExpectGone = ok
         Logs.i("检测到小程序启动广告: 点击跳过(${hit.x},${hit.y}) 第${miniTaps}次 ok=$ok")
         scheduleMiniProbe(token, MINI_VERIFY_DELAY_MS)
     }
@@ -552,20 +718,32 @@ class AdSkipService : AccessibilityService() {
         }
     }
 
-    /** 界面上的「抓取当前节点」按钮调用：把当前所有窗口节点树写进日志 */
+    /** 界面上的「抓取当前节点」按钮调用：把当前所有窗口节点树写进内存日志（不落盘） */
     fun dumpActiveWindow() {
         val dump = AdDetector.dumpActiveWindow(this)
-        Logs.i("===== 当前窗口节点树 =====\n$dump\n===== 节点树结束 =====")
+        Logs.memI("===== 当前窗口节点树 =====\n$dump\n===== 节点树结束 =====")
     }
 
     /**
      * 延时抓取：按按钮后用户切到目标 App 的广告页，[delayMs] 后自动把那个时刻的前台节点树写入日志。
      * （在应用内“立即抓取”只能抓到本应用自己的界面，抓广告页必须用延时抓取或 adb）
+     * 遍历最多 400 个节点、每个节点若干次跨进程调用，放到扫描线程执行，避免阻塞主线程/ANR。
      */
     fun dumpAfterDelay(delayMs: Long, onDone: (() -> Unit)? = null) {
         handler.postDelayed({
-            dumpActiveWindow()
-            onDone?.invoke()
+            try {
+                scanExecutor.execute {
+                    try {
+                        dumpActiveWindow()
+                    } catch (t: Throwable) {
+                        Logs.w("抓取节点异常: ${t.message}")
+                    }
+                    if (onDone != null) handler.post { onDone() }
+                }
+            } catch (t: Throwable) {
+                Logs.w("提交抓取节点任务失败: ${t.message}")
+                onDone?.invoke()
+            }
         }, delayMs)
     }
 
@@ -591,11 +769,19 @@ class AdSkipService : AccessibilityService() {
         private const val FAST_CLICK_NO_RESCAN_MS = 100L
         private const val SLOW_SCAN_MS = 300L
 
+        /** 慢扫描后的轮询退避上限 / 两次扫描之间的最短喘息时间 */
+        private const val MAX_POLL_BACKOFF_MS = 200L
+        private const val MAX_SLOW_SCAN_BACKOFF_MS = 200L
+
+        /** 命中后等待延迟期间窗口刚过期的点击宽限（慢扫描把命中发现得较晚时仍能完成点击） */
+        private const val HIT_CLICK_GRACE_MS = 2000L
+
         /** 点击跳过后的复验期：期间只对明确的“跳过”词控件做复检，不再点关闭/倒计时类弱候选 */
         private const val VERIFY_WINDOW_MS = 1500L
 
-        // 广告出现较晚的 App（如 B 站冷启动）：进入后 7.5s 内看到广告痕迹但本轮快到期时，延长一次窗口
-        private const val LATE_AD_EVIDENCE_WINDOW_MS = 7500L
+        // 广告出现较晚（B 站冷启动 7~10 秒才出跳过）/ 冷启动扫描很慢（百度网盘单次 1~3 秒）：
+        // 窗口结束前 2.5 秒内仍未命中且已有证据时，延长一次窗口
+        private const val EXTEND_TRIGGER_BEFORE_END_MS = 2500L
         private const val LATE_AD_EXTEND_MS = 6000L
         private const val LATE_AD_MAX_TOTAL_MS = 15000L
 

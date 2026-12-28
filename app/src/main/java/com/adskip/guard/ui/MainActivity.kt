@@ -113,8 +113,10 @@ class MainActivity : Activity() {
 
     /** 程序化刷新开关状态时临时屏蔽监听，避免回写配置 */
     private var binding = false
-    private var notifMissingHinted = false
+    /** 通知权限：每个 Activity 实例最多主动请求一次，避免“拒绝 → 回调 → 再请求”的自循环 */
+    private var notifPermissionRequested = false
     private var updatingBatchUi = false
+    private var appsLoading = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -189,21 +191,23 @@ class MainActivity : Activity() {
                 // 总开关是“程序运行与否”的唯一手动入口：立即反映到状态区、常驻通知与作用范围
                 refreshStatus()
                 syncKeeper()
+                if (checked) ensureNotifPermission()
+                applyMasterGate()
                 refreshVisibleApps()
             }
         }
         swWhiteList.setOnCheckedChangeListener { _, checked ->
-            if (!binding) {
+            if (!binding && rules.current.enabled) {
                 rules.setWhiteListMode(checked)
                 refreshApps(false)
                 refreshStatus()
             }
         }
         swJumpGuard.setOnCheckedChangeListener { _, checked ->
-            if (!binding) rules.setJumpGuard(checked)
+            if (!binding && rules.current.enabled) rules.setJumpGuard(checked)
         }
         swMiniAd.setOnCheckedChangeListener { _, checked ->
-            if (!binding) rules.setMiniProgramAd(checked)
+            if (!binding && rules.current.enabled) rules.setMiniProgramAd(checked)
         }
         btnSave.setOnClickListener { saveTiming() }
         btnPresetFast.setOnClickListener { applyPreset(0L) }
@@ -292,10 +296,9 @@ class MainActivity : Activity() {
 
         filterMode = FILTER_ALL
         updateFilterSelection()
-        appsCache = InstalledApps.load(this)
         bindConfig()
+        // 应用列表改为后台线程枚举，避免主线程 queryIntentActivities/getApplicationLabel 拖慢启动
         refreshApps(true)
-        refreshLog()
         switchTab(TAB_HOME)
     }
 
@@ -304,8 +307,9 @@ class MainActivity : Activity() {
         bindConfig()
         refreshHome()
         if (currentTab == TAB_APPS) refreshVisibleApps()
-        refreshLog()
+        if (currentTab == TAB_LOGS) refreshLog()
         syncKeeper()
+        ensureNotifPermission()
     }
 
     /**
@@ -317,7 +321,6 @@ class MainActivity : Activity() {
         if (isAccessibilityEnabled() && rules.current.enabled) {
             KeeperService.start(this)
             KeeperService.ping(this)
-            ensureNotifPermission()
         } else {
             KeeperService.stop(this)
         }
@@ -326,7 +329,15 @@ class MainActivity : Activity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQ_NOTIF) {
-            // 授权结果回来后再同步一次：让常驻服务重新提交通知
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                Logs.i("通知权限已授予")
+            } else {
+                Logs.w("通知权限被拒绝：常驻通知不会显示，可到系统设置里手动开启")
+            }
+            // 这里只同步服务状态，绝不再触发权限请求：否则拒绝/自动拒绝时会形成
+            // onRequestPermissionsResult → requestPermissions → 回调 的死循环
             syncKeeper()
         }
     }
@@ -334,21 +345,18 @@ class MainActivity : Activity() {
     /**
      * Android 13+ 不授权 POST_NOTIFICATIONS 时，前台服务照跑但通知不会出现在通知栏
      * （只会在系统「任务管理器」里可见），看起来就像“没有通知”。
-     * 每次回到页面只要没授权就再提醒并请求一次；授权了就不再打扰。
+     * 每个 Activity 实例最多主动请求一次；被拒绝后不再自动重试（避免无限弹窗/回调循环），
+     * 用户可到系统设置里手动开启，下次打开应用会再提示一次。
      */
     private fun ensureNotifPermission() {
         if (android.os.Build.VERSION.SDK_INT < 33) return
         val granted = checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
             android.content.pm.PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            notifMissingHinted = false
-            return
-        }
-        if (!notifMissingHinted) {
-            notifMissingHinted = true
-            Toast.makeText(this, "还没允许通知：常驻守护通知不会显示", Toast.LENGTH_LONG).show()
-            Logs.w("通知权限未授予（POST_NOTIFICATIONS），前台服务通知不会显示")
-        }
+        if (granted) return
+        if (notifPermissionRequested) return
+        notifPermissionRequested = true
+        Toast.makeText(this, "还没允许通知：常驻守护通知不会显示", Toast.LENGTH_LONG).show()
+        Logs.w("通知权限未授予（POST_NOTIFICATIONS），前台服务通知不会显示")
         try {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
         } catch (e: Exception) {
@@ -403,9 +411,34 @@ class MainActivity : Activity() {
         etAttempts.setText(c.maxAttempts.toString())
         updatePresetSelection(c.skipDelayMs)
         binding = false
+        applyMasterGate()
+    }
+
+    /**
+     * 主从联动：只有「启用守护」打开时，下面的功能开关与识别节奏设置才可操作；
+     * 总开关关闭时统一置灰禁用（保留已保存的值，重新启用守护后恢复可编辑）。
+     */
+    private fun applyMasterGate() {
+        val on = rules.current.enabled
+        val dim = if (on) 1f else 0.4f
+        swWhiteList.isEnabled = on
+        swJumpGuard.isEnabled = on
+        swMiniAd.isEnabled = on
+        (swWhiteList.parent as? View)?.alpha = dim
+        (swJumpGuard.parent as? View)?.alpha = dim
+        (swMiniAd.parent as? View)?.alpha = dim
+        btnPresetFast.isEnabled = on
+        btnPresetNormal.isEnabled = on
+        btnPresetSafe.isEnabled = on
+        etDelay.isEnabled = on
+        etAttempts.isEnabled = on
+        btnSave.isEnabled = on
+        // 整个识别节奏卡片一起置灰（父容器是 btnSave 所在的卡片 LinearLayout）
+        (btnSave.parent as? View)?.alpha = dim
     }
 
     private fun saveTiming() {
+        if (!rules.current.enabled) return
         val delay = etDelay.text.toString().trim().toLongOrNull() ?: 80L
         val attempts = etAttempts.text.toString().trim().toIntOrNull() ?: 3
         rules.setTiming(delay, attempts)
@@ -509,10 +542,30 @@ class MainActivity : Activity() {
     // =====================================================================
 
     private fun refreshApps(reload: Boolean) {
-        if (reload || appsCache.isEmpty()) {
-            appsCache = InstalledApps.load(this)
+        if ((reload || appsCache.isEmpty()) && !appsLoading) {
+            loadAppsAsync()
+            return
         }
         refreshVisibleApps()
+    }
+
+    /** 后台线程枚举可启动应用（queryIntentActivities + getApplicationLabel 走 Binder，别放主线程） */
+    private fun loadAppsAsync() {
+        appsLoading = true
+        Thread {
+            val list = try {
+                InstalledApps.load(this)
+            } catch (t: Throwable) {
+                Logs.w("加载应用列表失败: ${t.message}")
+                emptyList()
+            }
+            runOnUiThread {
+                appsLoading = false
+                appsCache = list
+                refreshVisibleApps()
+                if (currentTab == TAB_HOME) refreshHome()
+            }
+        }.start()
     }
 
     private fun setFilter(mode: Int) {
@@ -611,7 +664,8 @@ class MainActivity : Activity() {
     // =====================================================================
 
     private fun refreshLog() {
-        val t = Logs.text()
+        // 只取尾部展示：日志缓冲理论可达数百万字符，整份塞进 Spannable/TextView 会卡主线程并抬高内存峰值
+        val t = Logs.tailText(LOG_VIEW_MAX_CHARS)
         if (t.isEmpty()) {
             tvLog.text = "（暂无日志）"
             return
@@ -647,10 +701,14 @@ class MainActivity : Activity() {
 
     /** 把当前内存日志作为文本分享出去（发到微信/邮件/备忘录等），方便反馈调试 */
     private fun shareLog() {
-        val text = Logs.text()
+        var text = Logs.text()
         if (text.isEmpty()) {
             Toast.makeText(this, "暂无日志可分享", Toast.LENGTH_SHORT).show()
             return
+        }
+        // Intent 文本走 Binder（~1MB 上限）：超长会被系统拒绝（TransactionTooLargeException），截断后分享
+        if (text.length > MAX_SHARE_CHARS) {
+            text = "（日志过长，仅保留最近部分）\n" + text.takeLast(MAX_SHARE_CHARS)
         }
         try {
             val send = Intent(Intent.ACTION_SEND).apply {
@@ -674,5 +732,10 @@ class MainActivity : Activity() {
 
         private const val REQ_NOTIF = 1001
         private const val FILTER_DISABLED = 2
+
+        /** 日志页最多展示尾部字符数 */
+        private const val LOG_VIEW_MAX_CHARS = 64_000
+        /** 分享日志最多携带字符数（UTF-16 约 400KB，低于 Binder ~1MB 事务上限） */
+        private const val MAX_SHARE_CHARS = 200_000
     }
 }

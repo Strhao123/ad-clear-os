@@ -47,7 +47,9 @@ class RuleStore private constructor(context: Context) {
 
     private val listener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-            if (key == KEY_CONFIG || key == null) config = load()
+            if (key == KEY_CONFIG || key == null) {
+                synchronized(this@RuleStore) { config = load() }
+            }
         }
 
     init {
@@ -91,6 +93,7 @@ class RuleStore private constructor(context: Context) {
         )
     }
 
+    @Synchronized
     private fun update(transform: (SkipConfig) -> SkipConfig) {
         val next = transform(config)
         config = next
@@ -160,12 +163,13 @@ class RuleStore private constructor(context: Context) {
         return SkipConfig(
             enabled = o.optBoolean("enabled", true),
             whiteListMode = o.optBoolean("whiteListMode", false),
-            skipDelayMs = o.optLong("skipDelayMs", 80L),
-            clickCooldownMs = o.optLong("clickCooldownMs", 900L),
-            maxAttempts = o.optInt("maxAttempts", 3),
-            adWindowMs = o.optLong("adWindowMs", 8000L),
+            // 存档值同样做范围约束（与 setTiming 一致），避免被改过的 prefs 注入负延迟/超大窗口
+            skipDelayMs = o.optLong("skipDelayMs", 80L).coerceIn(0L, 3000L),
+            clickCooldownMs = o.optLong("clickCooldownMs", 900L).coerceIn(100L, 10_000L),
+            maxAttempts = o.optInt("maxAttempts", 3).coerceIn(1, 8),
+            adWindowMs = o.optLong("adWindowMs", 8000L).coerceIn(2000L, 20_000L),
             jumpGuardEnabled = o.optBoolean("jumpGuardEnabled", true),
-            jumpGuardWindowMs = o.optLong("jumpGuardWindowMs", 3000L),
+            jumpGuardWindowMs = o.optLong("jumpGuardWindowMs", 3000L).coerceIn(500L, 10_000L),
             miniProgramAdEnabled = o.optBoolean("miniProgramAd", true),
             overrides = overrides,
             excludePackages = excludes,

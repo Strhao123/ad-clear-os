@@ -2,6 +2,7 @@ package com.adskip.guard.core
 
 import android.accessibilityservice.AccessibilityService
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 
@@ -51,6 +52,20 @@ object AdDetector {
 
     /** 纯倒计时：5 / 5s / 5秒 / 跳过5s / 跳过 5 / 5s 跳过 */
     private val COUNTDOWN = Regex("^\\s*(?:跳过|跳過|skip)?\\s*\\d{1,2}\\s*(?:s|S|秒)?\\s*(?:跳过|跳過|skip)?\\s*$")
+
+    /**
+     * 跳过按钮的 resource-id 特征：部分开屏广告（如百度网盘使用的广告 SDK）把“跳过”做成图标/自绘控件，
+     * 节点没有可读文字，但 id 仍可暴露（无障碍配置已开启 flagReportViewIds）。
+     * 仅在"可点击 + 位于右上角（或有广告标识的右下角）"时才认可，避免误点媒体播放器的上一首/下一首等控件。
+     */
+    private val SKIP_ID_HINTS = listOf(
+        "splash_skip", "splashskip", "skip_btn", "skipbtn", "skip_button",
+        "skip_view", "skip_layout", "skip_text", "skip_container", "skipbutton",
+        "skip_ad", "skipad", "ad_skip"
+    )
+
+    /** 媒体控制类 id 一律排除 */
+    private val SKIP_ID_EXCLUDES = listOf("next", "prev", "forward", "back", "previous")
 
     private const val MAX_NODES = 1500
     private const val MAX_DEPTH = 32
@@ -174,6 +189,38 @@ object AdDetector {
         }
     }
 
+    private fun nodeViewId(node: AccessibilityNodeInfo): String? =
+        try {
+            node.viewIdResourceName
+        } catch (_: Exception) {
+            null
+        }
+
+    /** id 是否像“跳过”按钮（只取斜杠后的短名，排除上一首/下一首等媒体控制 id） */
+    private fun isSkipId(rawId: String?): Boolean {
+        if (rawId.isNullOrEmpty()) return false
+        val id = rawId.substringAfterLast('/').lowercase()
+        if (id.isEmpty()) return false
+        if (SKIP_ID_EXCLUDES.any { id.contains(it) }) return false
+        return SKIP_ID_HINTS.any { id.contains(it) }
+    }
+
+    /**
+     * 节点回收：API 33 起 recycle() 已是空操作；29~32 上不回收会累积节点池/finalizer 压力。
+     * [keep] 是需要留给调用方点击的目标节点（Hit.clickableNode），绝不能回收。
+     */
+    @Suppress("DEPRECATION")
+    private fun recycleNodes(nodes: List<AccessibilityNodeInfo>, keep: AccessibilityNodeInfo?) {
+        if (Build.VERSION.SDK_INT >= 33) return
+        for (n in nodes) {
+            if (n === keep) continue
+            try {
+                n.recycle()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     data class ScanResult(val hit: Hit?, val note: String, val debug: String = "")
 
     fun findSkipTarget(service: AccessibilityService, ownerPkg: String): Hit? =
@@ -209,8 +256,11 @@ object AdDetector {
         val deferred = ArrayList<Item>()
 
         val queue = ArrayDeque<Item>()
+        // 记录本棵树里取到的所有节点，结束后（API<33）统一回收；Hit.clickableNode 除外
+        val allNodes = ArrayList<AccessibilityNodeInfo>()
         for (root in collectRoots(service, ownerPkg)) {
             rootCount++
+            allNodes.add(root)
             queue.addLast(Item(root, null, 0))
         }
 
@@ -235,11 +285,16 @@ object AdDetector {
                 }
             }
 
-            if (visible && text.isNotEmpty() && text.length <= 16) {
+            if (visible) {
+                val shortText = text.length <= 16
                 val lower = text.lowercase()
-                val hasSkipWord = nodeSkipLabel(node, text, skipWords)
-                val isCountdown = nodeCountdown(node, text)
-                val isCloseText = CLOSE_TEXTS.any { lower == it }
+                val labelSkip = shortText && text.isNotEmpty() && nodeSkipLabel(node, text, skipWords)
+                // 文字读不到但 resource-id 像跳过按钮（自绘/图标型跳过）也算跳过类候选；
+                // evaluate 中还有“可点击 + 边角位置”的额外门槛，防止普通控件带 skip 字样被误点
+                val idSkip = shortText && !labelSkip && isSkipId(nodeViewId(node))
+                val hasSkipWord = labelSkip || idSkip
+                val isCountdown = shortText && text.isNotEmpty() && nodeCountdown(node, text)
+                val isCloseText = shortText && text.isNotEmpty() && CLOSE_TEXTS.any { lower == it }
                 val isCloseOnly = markerAny && isCloseText
 
                 if (!markerAny && !hasSkipWord && (isCountdown || isCloseText)) {
@@ -247,7 +302,7 @@ object AdDetector {
                 } else if (hasSkipWord || isCountdown || isCloseOnly) {
                     val ev = evaluate(
                         node, item.clickableAncestor, text, hasSkipWord, isCountdown,
-                        markerAny, markerTop, sw, sh, screenArea
+                        markerAny, markerTop, sw, sh, screenArea, idSkipOnly = idSkip
                     )
                     if (ev.detail.isNotEmpty()) notes.add(Triple(ev.score, text, ev.detail))
                     if (ev.hit != null && (best == null || ev.score > best.score)) {
@@ -271,6 +326,7 @@ object AdDetector {
                     } catch (_: Exception) {
                         null
                     } ?: continue
+                    allNodes.add(child)
                     queue.addLast(Item(child, nextClickable, item.depth + 1))
                 }
             }
@@ -288,7 +344,7 @@ object AdDetector {
                 if (!hasSkipWord && !isCountdown && !isCloseOnly) continue
                 val ev = evaluate(
                     item.node, item.clickableAncestor, text, hasSkipWord, isCountdown,
-                    true, markerTop, sw, sh, screenArea
+                    true, markerTop, sw, sh, screenArea, idSkipOnly = false
                 )
                 if (ev.detail.isNotEmpty()) notes.add(Triple(ev.score, text, ev.detail))
                 if (ev.hit != null && (best == null || ev.score > best.score)) best = ev.hit
@@ -304,7 +360,9 @@ object AdDetector {
             sb.toString().trim()
         }
         val debug = "win=$rootCount nodes=$nodeCount visible=$visibleCount"
-        return ScanResult(best, note, debug)
+        val result = ScanResult(best, note, debug)
+        recycleNodes(allNodes, best?.clickableNode)
+        return result
     }
 
     /** 给单个候选节点打分；命中且达阈值时产出 [Hit] */
@@ -318,7 +376,8 @@ object AdDetector {
         markerTop: Boolean,
         sw: Long,
         sh: Long,
-        screenArea: Long
+        screenArea: Long,
+        idSkipOnly: Boolean = false
     ): Eval {
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
@@ -343,6 +402,15 @@ object AdDetector {
             clickableAncestor.getBoundsInScreen(ab)
             val aArea = ab.width().toLong() * ab.height()
             if (!ab.isEmpty && aArea < screenArea * 0.8) clickTarget = clickableAncestor
+        }
+
+        // 仅靠 resource-id 识别的跳过控件（文字为空/不可读）：证据最弱，必须“自身/祖先可点击 +
+        // 位于右上角，或页面有广告标识且位于右下角”，与“纯倒计时”同等严格，避免误点普通带 skip 的控件
+        if (idSkipOnly) {
+            if (clickTarget == null) return Eval(0, "id含跳过但不可点击，忽略", null)
+            if (!(topRightCorner || (adMarker && bottomRightCorner))) {
+                return Eval(0, "id含跳过但不在右上角（或缺乏广告证据），忽略", null)
+            }
         }
 
         // 纯倒计时（没有“跳过”字样）的放行条件：
@@ -370,7 +438,7 @@ object AdDetector {
         when {
             hasSkipWord -> {
                 score += 5
-                parts.add("跳过词+5")
+                parts.add(if (idSkipOnly) "id跳过+5" else "跳过词+5")
             }
             isCountdown -> {
                 score += 3
@@ -458,24 +526,35 @@ object AdDetector {
             }
         }
         if (entries.isEmpty()) return "（没有可读取的窗口节点，请确认目标页面已在前台）"
+        val allNodes = ArrayList<AccessibilityNodeInfo>()
         for ((label, root) in entries) {
             sb.append("=== window: ").append(label).append(" ===\n")
             val counter = intArrayOf(0)
-            dumpNode(root, 0, sb, counter)
+            dumpNode(root, 0, sb, counter, allNodes)
         }
+        recycleNodes(allNodes, null)
         return sb.toString()
     }
 
-    private fun dumpNode(node: AccessibilityNodeInfo, depth: Int, sb: StringBuilder, counter: IntArray) {
+    private fun dumpNode(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        sb: StringBuilder,
+        counter: IntArray,
+        allNodes: MutableList<AccessibilityNodeInfo>
+    ) {
         if (counter[0] >= 400 || depth > 20) return
         counter[0]++
+        allNodes.add(node)
         val indent = "  ".repeat(depth)
         val b = Rect()
         node.getBoundsInScreen(b)
         val cls = node.className?.toString()?.substringAfterLast('.') ?: "?"
         val text = node.text?.toString()?.replace("\n", "\\n") ?: ""
         val desc = node.contentDescription?.toString()?.replace("\n", "\\n") ?: ""
+        val id = nodeViewId(node).orEmpty()
         sb.append(indent).append(cls)
+        if (id.isNotEmpty()) sb.append(" id=").append(id)
         if (text.isNotEmpty()) sb.append(" text=\"").append(text).append("\"")
         if (desc.isNotEmpty()) sb.append(" desc=\"").append(desc).append("\"")
         if (node.isClickable) sb.append(" clickable")
@@ -493,7 +572,7 @@ object AdDetector {
             } catch (_: Exception) {
                 null
             } ?: continue
-            dumpNode(child, depth + 1, sb, counter)
+            dumpNode(child, depth + 1, sb, counter, allNodes)
         }
     }
 

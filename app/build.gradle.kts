@@ -19,8 +19,8 @@ android {
         applicationId = "com.adskip.guard"
         minSdk = 29
         targetSdk = 34
-        versionCode = 111
-        versionName = "1.1.1"
+        versionCode = 120
+        versionName = "1.2.0"
     }
 
     signingConfigs {

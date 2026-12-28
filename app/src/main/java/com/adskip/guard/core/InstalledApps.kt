@@ -14,6 +14,24 @@ data class InstalledApp(
 object InstalledApps {
 
     private val launchableCache = ConcurrentHashMap<String, Boolean>()
+    private val homeCache = ConcurrentHashMap<String, Boolean>()
+
+    /**
+     * 该包名是否是系统桌面（默认 HOME）。
+     * 桌面一般没有 MAIN/LAUNCHER 入口（isLaunchable 为 false），但它是“离开当前 App、回到桌面”的明确信号。
+     */
+    fun isHome(context: Context, pkg: String): Boolean {
+        homeCache[pkg]?.let { return it }
+        val ok = try {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val ri = context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)
+            ri?.activityInfo?.packageName == pkg
+        } catch (e: Exception) {
+            false
+        }
+        homeCache[pkg] = ok
+        return ok
+    }
 
     /**
      * 该包名是否是一个“用户可从桌面启动的应用”（有 LAUNCHER 入口）。

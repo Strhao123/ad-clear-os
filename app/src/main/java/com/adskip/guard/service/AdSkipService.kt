@@ -141,6 +141,15 @@ class AdSkipService : AccessibilityService() {
         // 忽略非“桌面可启动应用”的瞬态窗口（如 com.vivo.systemuiplugin、锁屏/系统插件）：
         // 它们会短暂出现在前台，但不是真正的应用切换，不能用来开会话或触发误跳转回退
         if (!InstalledApps.isLaunchable(this, pkg)) {
+            // 系统桌面（默认 HOME）是“离开当前 App”的明确信号：桌面一般没有 LAUNCHER 入口、isLaunchable
+            // 判断不到，之前这里直接 return 会让 lastPkg 停留在上一个 App，导致“回桌面 → 再点开同一个 App”
+            // 永远不触发新一轮会话（B 站 / 百度地图等“有时候跳过失效”的根因之一）。
+            if (InstalledApps.isHome(this, pkg)) {
+                lastPkg = null
+                handler.removeCallbacks(pollRunnable)
+                session.reset()
+                Logs.i("回到桌面，前台记录已重置")
+            }
             return
         }
         val prev = lastPkg
@@ -256,6 +265,14 @@ class AdSkipService : AccessibilityService() {
         val scanCost = SystemClock.uptimeMillis() - scanStart
         val hit = scanned.hit
         if (hit == null) {
+            // 广告出现较晚的 App（如 B 站冷启动 7~10 秒才出跳过按钮）：
+            // 开屏前几秒已经看到广告痕迹（广告标识/候选）但本轮窗口快到头时，把窗口延长一次
+            if (scanned.note.isNotEmpty() &&
+                now - session.startedAt <= LATE_AD_EVIDENCE_WINDOW_MS &&
+                session.extendForLateAd(now, LATE_AD_EXTEND_MS, LATE_AD_MAX_TOTAL_MS)
+            ) {
+                Logs.i("看到广告痕迹，本轮会话延长至 ${session.windowMs}ms: $pkg")
+            }
             // 没命中时把扫描概况（取到几个窗口/多少节点/耗时）与最像跳过按钮的候选写进日志，便于适配调试（限频避免刷屏）
             val logNow = SystemClock.uptimeMillis()
             if (logNow - lastNoteLoggedAt >= NOTE_LOG_INTERVAL_MS) {
@@ -267,17 +284,17 @@ class AdSkipService : AccessibilityService() {
             return
         }
         // 已成功点过一次“跳过”后的复验规则：
-        //  - 只有再次看到带“跳过”词的控件，才说明上次没点掉，撤销 skipped 允许再试；
-        //  - 不带“跳过”词的候选（“关闭/×/倒计时数字”）直接忽略——以前没有这道拦截，
+        //  - 只有再次看到“跳过”文字按钮 / 倒计时按钮，才说明上次没点掉，撤销 skipped 允许再试；
+        //  - 其它弱候选（“关闭/×”等）直接忽略——以前没有这道拦截，
         //    页面上的其它“×/关闭”会被连着点 2~3 次，这就是“没广告却连续点”的主要来源。
         if (session.skipped) {
-            if (!hit.hasSkipWord) return
+            if (!hit.hasSkipWord && !hit.countdownButton) return
             session.skipped = false
             Logs.i("复验: $pkg 仍存在跳过控件'${hit.text}'，继续尝试跳过")
         }
-        // 只有明确的“跳过”控件才算“看到了广告”，用于误跳转回退判定；
-        // 以前任意命中（关闭/数字）都会写入 adSeenAt，假命中后用户自己切 App 也可能被误拉回
-        if (hit.hasSkipWord) session.adSeenAt = SystemClock.uptimeMillis()
+        // 明确的“跳过”文字按钮、或带广告标识的倒计时按钮才算“看到了广告”，用于误跳转回退判定；
+        // 其它弱命中（关闭/×等）不写入 adSeenAt，避免假命中后用户自己切 App 也被误拉回
+        if (hit.hasSkipWord || hit.countdownButton) session.adSeenAt = SystemClock.uptimeMillis()
         pendingClick = true
         Logs.i("命中: $pkg text='${hit.text}' score=${hit.score} (${scanned.debug}) cost=${scanCost}ms 准备点击")
 
@@ -302,9 +319,9 @@ class AdSkipService : AccessibilityService() {
             } else {
                 hit
             }
-            // 复检/等延迟期间可能已经点过一次跳过：仍然只允许“跳过”词候选继续
+            // 复检/等延迟期间可能已经点过一次跳过：仍然只允许“跳过”文字按钮 / 倒计时按钮继续
             if (session.skipped) {
-                if (!again.hasSkipWord) return@postDelayed
+                if (!again.hasSkipWord && !again.countdownButton) return@postDelayed
                 session.skipped = false
             }
             session.attempts++
@@ -576,6 +593,11 @@ class AdSkipService : AccessibilityService() {
 
         /** 点击跳过后的复验期：期间只对明确的“跳过”词控件做复检，不再点关闭/倒计时类弱候选 */
         private const val VERIFY_WINDOW_MS = 1500L
+
+        // 广告出现较晚的 App（如 B 站冷启动）：进入后 7.5s 内看到广告痕迹但本轮快到期时，延长一次窗口
+        private const val LATE_AD_EVIDENCE_WINDOW_MS = 7500L
+        private const val LATE_AD_EXTEND_MS = 6000L
+        private const val LATE_AD_MAX_TOTAL_MS = 15000L
 
         /** 当前已连接的服务实例；未开启无障碍时为 null */
         @Volatile

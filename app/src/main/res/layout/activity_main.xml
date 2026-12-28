@@ -54,7 +54,7 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="monospace"
                         android:includeFontPadding="false"
-                        android:text="v1.1"
+                        android:text="v1.2"
                         android:textColor="@color/muted"
                         android:textSize="10sp" />
                 </LinearLayout>

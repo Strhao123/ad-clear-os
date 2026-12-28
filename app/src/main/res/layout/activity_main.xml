@@ -54,7 +54,7 @@
                         android:layout_height="wrap_content"
                         android:fontFamily="monospace"
                         android:includeFontPadding="false"
-                        android:text="v1.0"
+                        android:text="v1.1"
                         android:textColor="@color/muted"
                         android:textSize="10sp" />
                 </LinearLayout>
@@ -491,6 +491,52 @@
 
                         <Switch
                             android:id="@+id/swJumpGuard"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:showText="false"
+                            android:splitTrack="false"
+                            android:switchMinWidth="44dp"
+                            android:thumb="@drawable/switch_thumb"
+                            android:track="@drawable/switch_track" />
+                    </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginStart="16dp"
+                        android:layout_marginEnd="16dp"
+                        android:background="@color/divider_soft" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:minHeight="49dp"
+                        android:orientation="horizontal"
+                        android:paddingLeft="16dp"
+                        android:paddingTop="6dp"
+                        android:paddingRight="16dp"
+                        android:paddingBottom="6dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:fontFamily="sans-serif-medium"
+                                android:includeFontPadding="false"
+                                android:text="跳过小程序启动广告"
+                                android:textColor="@color/ink"
+                                android:textSize="15sp" />
+
+                        </LinearLayout>
+
+                        <Switch
+                            android:id="@+id/swMiniAd"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:showText="false"

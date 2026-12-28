@@ -1,17 +1,22 @@
 package com.adskip.guard.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityService.TakeScreenshotCallback
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.adskip.guard.core.AdDetector
 import com.adskip.guard.core.AdSession
 import com.adskip.guard.core.InstalledApps
 import com.adskip.guard.core.Logs
+import com.adskip.guard.core.MiniAdDetector
 import com.adskip.guard.core.RuleStore
 import com.adskip.guard.core.StatsStore
 import java.util.concurrent.Executors
@@ -36,6 +41,19 @@ class AdSkipService : AccessibilityService() {
     @Volatile
     private var pendingClick = false
 
+    // ---- 微信小程序封面广告（截屏识别）状态 ----
+    /** 探测轮次令牌：每次开始 / 结束都自增，用来作废上一轮还在路上的截图回调 */
+    private var miniToken = 0
+    private var miniProbing = false
+    private var miniStartedAt = 0L
+    private var miniTaps = 0
+    private var miniLastTapAt = 0L
+    private var miniLastTriggerAt = 0L
+    /** 已点击“跳过”，等复验确认广告消失 */
+    private var miniExpectGone = false
+    private var miniShotInFlight = false
+    private var miniShotFailures = 0
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -49,6 +67,7 @@ class AdSkipService : AccessibilityService() {
         pendingClick = false
         lastScanAt = 0L
         lastNoteLoggedAt = 0L
+        resetMiniAdState()
         // 无障碍已连上且总开关打开：拉起同进程的常驻前台服务，抬高优先级降低被清理概率
         if (rules.current.enabled) KeeperService.start(this)
         Logs.i("无障碍服务已连接，总开关=${rules.current.enabled}，白名单模式=${rules.current.whiteListMode}")
@@ -61,6 +80,7 @@ class AdSkipService : AccessibilityService() {
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         if (instance === this) instance = null
         pendingClick = false
+        resetMiniAdState()
         handler.removeCallbacksAndMessages(null)
         // 无障碍被关闭/解绑：常驻通知没有意义了，顺手停掉
         KeeperService.stop(this)
@@ -70,6 +90,7 @@ class AdSkipService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
+        resetMiniAdState()
         handler.removeCallbacksAndMessages(null)
         scanExecutor.shutdownNow()
         super.onDestroy()
@@ -80,11 +101,17 @@ class AdSkipService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                val cls = event.className?.toString()?.substringAfterLast('.') ?: ""
-                // 只按“包名变化”判断真正的前台切换。
-                // （v0.1.12~0.1.14 曾在同包名静默 2.5s 后把窗口变化当成“重新进入前台”重开会话，
-                //   实测微信等 App 内部切页面——设置、聊天、图片查看——都会命中，等于在正常页面开 8s 扫描窗口，
-                //   是“没广告却乱点”的主要来源之一，已移除。）
+                val fullCls = event.className?.toString() ?: ""
+                val cls = fullCls.substringAfterLast('.')
+                // 微信不会把小程序界面暴露给无障碍节点树，封面广告只能靠“进入小程序页面”这个事件
+                // 触发截屏识别（见 MiniAdProbe 部分），这里单独路由，不影响普通 App 的开屏会话。
+                if (pkg == WECHAT_PKG) {
+                    if (isMiniProgramActivity(fullCls)) {
+                        onMiniProgramEntered(fullCls)
+                    } else if (fullCls.startsWith("com.tencent.mm.")) {
+                        cancelMiniAdProbe()
+                    }
+                }
                 if (pkg != lastPkg) onForegroundChanged(pkg, cls)
             }
 
@@ -109,6 +136,8 @@ class AdSkipService : AccessibilityService() {
 
     private fun onForegroundChanged(pkg: String, cls: String) {
         val now = SystemClock.uptimeMillis()
+        // 切到别的 App 时，正在进行的“小程序封面广告”探测立即作废
+        if (pkg != WECHAT_PKG) cancelMiniAdProbe()
         // 忽略非“桌面可启动应用”的瞬态窗口（如 com.vivo.systemuiplugin、锁屏/系统插件）：
         // 它们会短暂出现在前台，但不是真正的应用切换，不能用来开会话或触发误跳转回退
         if (!InstalledApps.isLaunchable(this, pkg)) {
@@ -121,6 +150,7 @@ class AdSkipService : AccessibilityService() {
         if (!c.enabled) {
             handler.removeCallbacks(pollRunnable)
             session.reset()
+            cancelMiniAdProbe()
             // 总开关已关：常驻通知也没有存在意义，顺手收掉
             KeeperService.stop(this)
             return
@@ -296,6 +326,200 @@ class AdSkipService : AccessibilityService() {
         }, c.skipDelayMs)
     }
 
+    // =====================================================================
+    // 微信小程序封面广告（进入小程序时的启动广告）
+    //
+    // 微信不向无障碍服务暴露小程序页面的控件节点（节点树为空壳），所以无法像普通 App 那样
+    // 遍历节点找“跳过”。这里改为：监听到“进入小程序页面”的事件后，在几秒内连续用
+    // AccessibilityService.takeScreenshot 截屏（仅内存分析、不保存、不上传），
+    // 由 MiniAdDetector 识别顶部固定的「广告 ⌄ 跳过 N秒」操作条，命中后按坐标模拟点击“跳过”。
+    // =====================================================================
+
+    private fun isMiniProgramActivity(fullCls: String): Boolean {
+        return fullCls.startsWith("com.tencent.mm.plugin.appbrand.ui.AppBrandUI") ||
+            fullCls.startsWith("com.tencent.mm.plugin.appbrand.launching.AppBrandLaunchProxyUI")
+    }
+
+    private fun resetMiniAdState() {
+        miniToken++
+        miniProbing = false
+        miniExpectGone = false
+        miniShotInFlight = false
+        miniTaps = 0
+        miniShotFailures = 0
+    }
+
+    /** 进入/切换微信页面时调用：小程序页面开启探测，其它微信页面则取消探测 */
+    private fun onMiniProgramEntered(fullCls: String) {
+        if (!::rules.isInitialized) return
+        val c = rules.current
+        if (!c.enabled || !c.miniProgramAdEnabled || !rules.isEnabledFor(WECHAT_PKG)) return
+        // takeScreenshot 需要 Android 11（API 30）及以上
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        if (miniProbing) return
+        val now = SystemClock.uptimeMillis()
+        if (now - miniLastTriggerAt < MINI_RETRIGGER_COOLDOWN_MS) return
+        miniLastTriggerAt = now
+        miniToken++
+        val token = miniToken
+        miniProbing = true
+        miniStartedAt = now
+        miniTaps = 0
+        miniLastTapAt = 0L
+        miniExpectGone = false
+        miniShotInFlight = false
+        miniShotFailures = 0
+        Logs.i("进入小程序: ${fullCls.substringAfterLast('.')}，检测启动广告")
+        scheduleMiniProbe(token, MINI_FIRST_PROBE_MS)
+    }
+
+    /** 不再处于小程序页面 / 切走 App / 关闭开关时，结束本轮探测（静默作废在途回调） */
+    private fun cancelMiniAdProbe() {
+        if (!miniProbing && !miniExpectGone && !miniShotInFlight) return
+        miniToken++
+        miniProbing = false
+        miniExpectGone = false
+        miniShotInFlight = false
+    }
+
+    private fun endMiniProbe(token: Int, reason: String, log: Boolean = false) {
+        if (token != miniToken) return
+        miniProbing = false
+        miniExpectGone = false
+        miniShotInFlight = false
+        miniToken++
+        if (log) Logs.i("小程序启动广告检测结束: $reason")
+    }
+
+    private fun scheduleMiniProbe(token: Int, delayMs: Long) {
+        if (token != miniToken || !miniProbing) return
+        handler.postDelayed({ runMiniProbe(token) }, delayMs)
+    }
+
+    private fun runMiniProbe(token: Int) {
+        if (token != miniToken || !miniProbing) return
+        val c = rules.current
+        if (!c.enabled || !c.miniProgramAdEnabled || !rules.isEnabledFor(WECHAT_PKG)) {
+            endMiniProbe(token, "开关已关闭")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            endMiniProbe(token, "系统版本不支持")
+            return
+        }
+        val now = SystemClock.uptimeMillis()
+        // 已点击后多给一点时间做“广告消失”复验
+        val limit = MINI_PROBE_WINDOW_MS + if (miniExpectGone) MINI_VERIFY_DELAY_MS * 2 else 0L
+        if (now - miniStartedAt > limit) {
+            endMiniProbe(token, "窗口结束")
+            return
+        }
+        if (miniShotInFlight) return
+        miniShotInFlight = true
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    var bmp: Bitmap? = null
+                    try {
+                        val hb = result.hardwareBuffer
+                        try {
+                            val hw = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
+                            // copy 成软件位图后再关闭 HardwareBuffer，避免像素访问时 buffer 已释放
+                            bmp = hw?.copy(Bitmap.Config.ARGB_8888, false)
+                        } finally {
+                            try {
+                                hb.close()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Logs.w("小程序广告检测截图解码异常: ${t.message}")
+                    }
+                    miniShotInFlight = false
+                    if (token != miniToken || !miniProbing) {
+                        bmp?.recycle()
+                        return
+                    }
+                    val d = resources.displayMetrics.density
+                    val hit = try {
+                        if (bmp != null) MiniAdDetector.detect(bmp, d) else null
+                    } catch (t: Throwable) {
+                        Logs.w("小程序广告检测分析异常: ${t.message}")
+                        null
+                    }
+                    bmp?.recycle()
+                    miniShotFailures = 0
+                    handleMiniShot(token, hit)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    miniShotInFlight = false
+                    if (token != miniToken || !miniProbing) return
+                    // code=3（ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT）只是距上次截图太近，
+                    // 多等一会儿再试即可，不算致命失败
+                    if (errorCode == 3) {
+                        scheduleMiniProbe(token, MINI_PROBE_INTERVAL_MS + 320L)
+                        return
+                    }
+                    miniShotFailures++
+                    Logs.w("小程序广告检测截图失败 code=$errorCode (第${miniShotFailures}次)")
+                    if (miniShotFailures >= MINI_MAX_SHOT_FAILURES) {
+                        endMiniProbe(token, "截图不可用", log = true)
+                    } else {
+                        scheduleMiniProbe(token, MINI_PROBE_INTERVAL_MS)
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            miniShotInFlight = false
+            Logs.w("小程序广告检测发起截图异常: ${t.message}")
+            endMiniProbe(token, "截图异常")
+        }
+    }
+
+    private fun handleMiniShot(token: Int, hit: MiniAdDetector.Hit?) {
+        if (token != miniToken || !miniProbing) return
+        val now = SystemClock.uptimeMillis()
+        if (hit == null) {
+            if (miniExpectGone) {
+                // 点击之后再看已经识别不到操作条：说明广告已经被跳过
+                miniProbing = false
+                miniExpectGone = false
+                miniToken++
+                StatsStore.recordSkip(this, WECHAT_PKG)
+                Logs.s("跳过小程序启动广告: 微信 点击'跳过'成功 (${now - miniStartedAt}ms)")
+                return
+            }
+            if (now - miniStartedAt >= MINI_PROBE_WINDOW_MS) {
+                endMiniProbe(token, "未发现广告")
+                return
+            }
+            scheduleMiniProbe(token, MINI_PROBE_INTERVAL_MS)
+            return
+        }
+        // 看到封面广告操作条
+        // 操作条刚淡入时点它大概率不响应（同类工具的经验：过早点击首次跳不过），
+        // 所以探测开始后的前 1.4 秒只识别不点击，确认稳定存在后再点。
+        if (now - miniStartedAt < MINI_MIN_TAP_DELAY_MS) {
+            scheduleMiniProbe(token, MINI_PROBE_INTERVAL_MS)
+            return
+        }
+        if (miniTaps >= MINI_MAX_TAPS) {
+            endMiniProbe(token, "广告仍在（已达尝试上限）", log = true)
+            return
+        }
+        if (now - miniLastTapAt < MINI_TAP_COOLDOWN_MS) {
+            scheduleMiniProbe(token, MINI_PROBE_INTERVAL_MS)
+            return
+        }
+        miniTaps++
+        miniLastTapAt = now
+        miniExpectGone = true
+        val ok = tap(hit.x, hit.y)
+        Logs.i("检测到小程序启动广告: 点击跳过(${hit.x},${hit.y}) 第${miniTaps}次 ok=$ok")
+        scheduleMiniProbe(token, MINI_VERIFY_DELAY_MS)
+    }
+
     /** 手势点击兜底：用于自身不可点击、又没有合适可点击祖先的文本节点 */
     private fun tap(x: Int, y: Int): Boolean {
         return try {
@@ -330,6 +554,20 @@ class AdSkipService : AccessibilityService() {
 
     companion object {
         private const val SCAN_MIN_INTERVAL_MS = 100L
+
+        /** 微信包名 */
+        private const val WECHAT_PKG = "com.tencent.mm"
+
+        // 小程序封面广告探测节奏：进入小程序页面后 3.6 秒内反复截屏识别
+        private const val MINI_FIRST_PROBE_MS = 180L
+        private const val MINI_PROBE_INTERVAL_MS = 420L
+        private const val MINI_VERIFY_DELAY_MS = 420L
+        private const val MINI_PROBE_WINDOW_MS = 3600L
+        private const val MINI_MIN_TAP_DELAY_MS = 1400L
+        private const val MINI_TAP_COOLDOWN_MS = 400L
+        private const val MINI_RETRIGGER_COOLDOWN_MS = 5000L
+        private const val MINI_MAX_TAPS = 3
+        private const val MINI_MAX_SHOT_FAILURES = 2
         private const val NOTE_LOG_INTERVAL_MS = 1000L
         private const val POLL_INTERVAL_MS = 100L
         private const val POLL_START_DELAY_MS = 40L

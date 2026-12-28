@@ -22,6 +22,7 @@ keystore/
 # 本地构建的安装包（仅保留当前发布版 APK 供用户直接下载，其余不入库）
 dist/*
 !dist/AdSkipGuard-v1.0.0.apk
+!dist/AdSkipGuard-v1.1.0.apk
 /*.apk
 
 # 设计稿与内部文档（仅保留 README）

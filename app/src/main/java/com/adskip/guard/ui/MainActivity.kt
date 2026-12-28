@@ -56,6 +56,7 @@ class MainActivity : Activity() {
     private lateinit var swMaster: Switch
     private lateinit var swWhiteList: Switch
     private lateinit var swJumpGuard: Switch
+    private lateinit var swMiniAd: Switch
     private lateinit var etDelay: EditText
     private lateinit var etAttempts: EditText
     private lateinit var btnPresetFast: View
@@ -136,6 +137,7 @@ class MainActivity : Activity() {
         swMaster = findViewById(R.id.swMaster)
         swWhiteList = findViewById(R.id.swWhiteList)
         swJumpGuard = findViewById(R.id.swJumpGuard)
+        swMiniAd = findViewById(R.id.swMiniAd)
         etDelay = findViewById(R.id.etDelay)
         etAttempts = findViewById(R.id.etAttempts)
         btnPresetFast = findViewById(R.id.btnPresetFast)
@@ -199,6 +201,9 @@ class MainActivity : Activity() {
         }
         swJumpGuard.setOnCheckedChangeListener { _, checked ->
             if (!binding) rules.setJumpGuard(checked)
+        }
+        swMiniAd.setOnCheckedChangeListener { _, checked ->
+            if (!binding) rules.setMiniProgramAd(checked)
         }
         btnSave.setOnClickListener { saveTiming() }
         btnPresetFast.setOnClickListener { applyPreset(0L) }
@@ -393,6 +398,7 @@ class MainActivity : Activity() {
         swMaster.isChecked = c.enabled
         swWhiteList.isChecked = c.whiteListMode
         swJumpGuard.isChecked = c.jumpGuardEnabled
+        swMiniAd.isChecked = c.miniProgramAdEnabled
         etDelay.setText(c.skipDelayMs.toString())
         etAttempts.setText(c.maxAttempts.toString())
         updatePresetSelection(c.skipDelayMs)

@@ -22,6 +22,8 @@ data class SkipConfig(
     val jumpGuardEnabled: Boolean = true,
     /** 看到广告后多久之内发生的跨应用跳转视为“疑似误跳转” */
     val jumpGuardWindowMs: Long = 3000L,
+    /** 微信小程序封面广告（进入小程序时的启动广告）跳过开关 */
+    val miniProgramAdEnabled: Boolean = true,
     /** 按包名的显式开关 */
     val overrides: Map<String, Boolean> = emptyMap(),
     /** 永不处理的包名（桌面、输入法、系统界面等） */
@@ -78,6 +80,8 @@ class RuleStore private constructor(context: Context) {
 
     fun setJumpGuard(enabled: Boolean) = update { it.copy(jumpGuardEnabled = enabled) }
 
+    fun setMiniProgramAd(enabled: Boolean) = update { it.copy(miniProgramAdEnabled = enabled) }
+
     fun setTiming(delayMs: Long, maxAttempts: Int) = update {
         it.copy(
             skipDelayMs = delayMs.coerceIn(0L, 3000L),
@@ -118,6 +122,7 @@ class RuleStore private constructor(context: Context) {
         o.put("adWindowMs", c.adWindowMs)
         o.put("jumpGuardEnabled", c.jumpGuardEnabled)
         o.put("jumpGuardWindowMs", c.jumpGuardWindowMs)
+        o.put("miniProgramAd", c.miniProgramAdEnabled)
         val ov = JSONObject()
         for ((k, v) in c.overrides) ov.put(k, v)
         o.put("overrides", ov)
@@ -161,6 +166,7 @@ class RuleStore private constructor(context: Context) {
             adWindowMs = o.optLong("adWindowMs", 8000L),
             jumpGuardEnabled = o.optBoolean("jumpGuardEnabled", true),
             jumpGuardWindowMs = o.optLong("jumpGuardWindowMs", 3000L),
+            miniProgramAdEnabled = o.optBoolean("miniProgramAd", true),
             overrides = overrides,
             excludePackages = excludes,
             extraKeywords = keywords

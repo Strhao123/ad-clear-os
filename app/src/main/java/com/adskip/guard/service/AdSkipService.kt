@@ -182,6 +182,17 @@ class AdSkipService : AccessibilityService() {
         // 它们会短暂出现在前台，但不是真正的应用切换，不能用来开会话或触发误跳转回退；
         // 也不能因为它们取消正在进行的“小程序封面广告”探测（否则弹一次通知/音量条就会打断）。
         if (!InstalledApps.isLaunchable(this, pkg)) return
+        // 排除名单 / 未启用的应用（输入法键盘、系统界面、本应用自身、用户关闭的 App）不是“真正的应用切换”：
+        // 输入法键盘（如微信键盘 com.tencent.wetype）带 LAUNCHER 入口且内置排除，键盘一弹出/收起就会改写
+        // lastPkg 并重置会话，切回原 App 时被当成“重新进入前台”新开 8 秒扫描窗口——这是闲鱼搜索页反复
+        // 误点“35”、其他 App 打字后内容页被扫描的触发链路。这里直接忽略这类包的事件：不改 lastPkg、
+        // 不重置当前会话，也不取消小程序探测。
+        if (::rules.isInitialized) {
+            val cur = rules.current
+            if (cur.enabled && (cur.excludePackages.contains(pkg) || !rules.isEnabledFor(pkg))) {
+                return
+            }
+        }
         // 确认切到了另一个真正的 App：正在进行的“小程序封面广告”探测立即作废
         if (pkg != WECHAT_PKG) cancelMiniAdProbe()
         val prev = lastPkg
@@ -336,6 +347,16 @@ class AdSkipService : AccessibilityService() {
             }
             return
         }
+        // 纯倒计时（无“跳过”字样）命中后不立即点：先观察数值是否真的在递减。
+        // 静态数字（价格/角标/评分/计数等）不会递减，确认失败则本会话忽略该位置，
+        // 防止把内容页角落的普通数字当倒计时跳过按钮（闲鱼“35”、美团“68”、建行“49”）。
+        if (hit.countdownButton) {
+            when (confirmCountdown(pkg, hit, tNow)) {
+                COUNTDOWN_WAIT -> return
+                COUNTDOWN_REJECT -> return
+                else -> { /* 已确认递减，继续走点击流程 */ }
+            }
+        }
         // 已成功点过一次“跳过”后的复验规则：
         //  - 只有再次看到“跳过”文字按钮 / 倒计时按钮，才说明上次没点掉，撤销 skipped 允许再试；
         //  - 其它弱候选（“关闭/×”等）直接忽略——以前没有这道拦截，
@@ -358,6 +379,69 @@ class AdSkipService : AccessibilityService() {
         // 不再多扫一遍——冷启动时广告 App 的无障碍查询可能阻塞几百毫秒，复检会把点击明显推后。
         val useRescan = c.skipDelayMs > FAST_CLICK_NO_RESCAN_MS
         handler.postDelayed({ revalidateAndClick(pkg, gen, hit, useRescan) }, c.skipDelayMs)
+    }
+
+    /**
+     * 纯倒计时候选的“递减确认”：同一位置、数值严格变小才算确认；
+     * 观察超时仍未递减则判定为静态普通数字，记录该位置并在本会话内忽略。
+     * 仅在扫描线程（tryHandle）调用，串行执行，无并发。
+     */
+    private fun confirmCountdown(pkg: String, hit: AdDetector.Hit, now: Long): Int {
+        val cx = hit.bounds.centerX()
+        val cy = hit.bounds.centerY()
+        val v = hit.countdownValue
+        if (v <= 0) return COUNTDOWN_REJECT
+        // 本会话已判定为普通数字的位置：直接忽略，不再重复观察/刷日志
+        if (session.cdRejectedCx >= 0 &&
+            kotlin.math.abs(cx - session.cdRejectedCx) <= COUNTDOWN_POS_TOLERANCE_X &&
+            kotlin.math.abs(cy - session.cdRejectedCy) <= COUNTDOWN_POS_TOLERANCE_Y
+        ) return COUNTDOWN_REJECT
+        // 首次看到候选：只记录，等下一轮扫描确认
+        if (session.cdValue < 0) {
+            session.cdValue = v
+            session.cdCx = cx
+            session.cdCy = cy
+            session.cdFirstAt = now
+            Logs.i("倒计时候选待确认: $pkg text='${hit.text}' value=$v")
+            return COUNTDOWN_WAIT
+        }
+        val sameSpot = kotlin.math.abs(cx - session.cdCx) <= COUNTDOWN_POS_TOLERANCE_X &&
+            kotlin.math.abs(cy - session.cdCy) <= COUNTDOWN_POS_TOLERANCE_Y
+        if (!sameSpot) {
+            // 换了位置：以新候选重新开始观察
+            session.cdValue = v
+            session.cdCx = cx
+            session.cdCy = cy
+            session.cdFirstAt = now
+            return COUNTDOWN_WAIT
+        }
+        if (v < session.cdValue) {
+            val from = session.cdValue
+            session.cdValue = -1
+            session.cdCx = -1
+            session.cdCy = -1
+            session.cdFirstAt = 0L
+            Logs.i("倒计时确认递减: $pkg '$from' -> '$v'，准备点击")
+            return COUNTDOWN_CONFIRMED
+        }
+        if (v > session.cdValue) {
+            // 数值变大（比如倒计时被重置）：重新计时观察
+            session.cdValue = v
+            session.cdFirstAt = now
+            return COUNTDOWN_WAIT
+        }
+        val waited = now - session.cdFirstAt
+        if (waited >= COUNTDOWN_CONFIRM_TIMEOUT_MS) {
+            session.cdRejectedCx = cx
+            session.cdRejectedCy = cy
+            session.cdValue = -1
+            session.cdCx = -1
+            session.cdCy = -1
+            session.cdFirstAt = 0L
+            Logs.i("倒计时未递减，判定为普通数字并忽略: $pkg text='${hit.text}' 观察${waited}ms")
+            return COUNTDOWN_REJECT
+        }
+        return COUNTDOWN_WAIT
     }
 
     /** 只释放属于 [gen] 的挂起点击标记，避免旧会话回调清掉新会话的 pendingClick */
@@ -778,6 +862,14 @@ class AdSkipService : AccessibilityService() {
 
         /** 点击跳过后的复验期：期间只对明确的“跳过”词控件做复检，不再点关闭/倒计时类弱候选 */
         private const val VERIFY_WINDOW_MS = 1500L
+
+        // 纯倒计时递减确认：观察窗口与位置匹配容差（同一位置的数值在窗口内必须严格递减）
+        private const val COUNTDOWN_CONFIRM_TIMEOUT_MS = 1400L
+        private const val COUNTDOWN_POS_TOLERANCE_X = 48
+        private const val COUNTDOWN_POS_TOLERANCE_Y = 24
+        private const val COUNTDOWN_WAIT = 0
+        private const val COUNTDOWN_REJECT = 1
+        private const val COUNTDOWN_CONFIRMED = 2
 
         // 广告出现较晚（B 站冷启动 7~10 秒才出跳过）/ 冷启动扫描很慢（百度网盘单次 1~3 秒）：
         // 窗口结束前 2.5 秒内仍未命中且已有证据时，延长一次窗口

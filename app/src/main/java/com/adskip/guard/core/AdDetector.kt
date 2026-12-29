@@ -35,7 +35,9 @@ object AdDetector {
         /** 是否带明确的“跳过”词（用于点击后复验是不是点掉了真正的跳过按钮） */
         val hasSkipWord: Boolean = false,
         /** 是否是“纯倒计时”样式的跳过按钮（右上/右下角，无“跳过”字样；如 B 站部分开屏广告） */
-        val countdownButton: Boolean = false
+        val countdownButton: Boolean = false,
+        /** 纯倒计时按钮当前显示的秒数（仅 countdownButton=true 时有意义，未解析出为 -1） */
+        val countdownValue: Int = -1
     )
 
     /** 明确的“跳过”词根 */
@@ -52,6 +54,16 @@ object AdDetector {
 
     /** 纯倒计时：5 / 5s / 5秒 / 跳过5s / 跳过 5 / 5s 跳过 */
     private val COUNTDOWN = Regex("^\\s*(?:跳过|跳過|skip)?\\s*\\d{1,2}\\s*(?:s|S|秒)?\\s*(?:跳过|跳過|skip)?\\s*$")
+
+    /** 从倒计时文本里取秒数：跳过 12 → 12，5s → 5 */
+    private val COUNTDOWN_NUMBER = Regex("\\d{1,2}")
+
+    /**
+     * 纯数字倒计时（不带“跳过”字样）允许的最大秒数。
+     * 开屏广告倒计时不会超过 30 秒；更大的数字（价格 35、68、评分 49 等）直接排除，
+     * 避免把内容页角落里的普通数字当倒计时按钮（闲鱼搜索页点“35”、美团点“68”、建行点“49”）。
+     */
+    private const val MAX_BARE_COUNTDOWN_VALUE = 30
 
     /**
      * 跳过按钮的 resource-id 特征：部分开屏广告（如百度网盘使用的广告 SDK）把“跳过”做成图标/自绘控件，
@@ -168,6 +180,11 @@ object AdDetector {
         val raw = node.text?.toString()?.trim().orEmpty()
         val desc = node.contentDescription?.toString()?.trim().orEmpty()
         return COUNTDOWN.matches(raw) || COUNTDOWN.matches(desc)
+    }
+
+    private fun countdownValue(text: String): Int {
+        val m = COUNTDOWN_NUMBER.find(text) ?: return -1
+        return m.value.toIntOrNull() ?: -1
     }
 
     private fun nodeAdMarker(node: AccessibilityNodeInfo, combined: String): Boolean {
@@ -414,20 +431,30 @@ object AdDetector {
         }
 
         // 纯倒计时（没有“跳过”字样）的放行条件：
-        //  - 右上角：原有规则，可能是跳过按钮；
-        //  - 右下角：必须同时满足“屏幕顶部有广告标识 + 自身可点击”（证据较弱，如 B 站部分只有数字倒计时的开屏广告）；
+        //  - 数值必须是 1~30 秒，超出范围的（价格、积分、评分、未读数等普通数字）一律不当倒计时；
+        //  - 右上角 / 右下角，且屏幕顶部区域出现广告标识（居中的信息流也有“广告”标注，不能只看页面任意位置）；
+        //  - 右下角还必须自身/祖先可点击；
         //  - 其它位置（页面中间/中上部等）的数字一律忽略。
+        //  另外服务层还会要求“连续两次扫描数值确实在递减”才点击（静态数字不可能通过）。
         if (isCountdown && !hasSkipWord) {
-            val topOk = topRightCorner
+            val value = countdownValue(text)
+            if (value !in 1..MAX_BARE_COUNTDOWN_VALUE) {
+                return Eval(0, "纯数字${if (value > MAX_BARE_COUNTDOWN_VALUE) ">$MAX_BARE_COUNTDOWN_VALUE" else "无效"}，不作为倒计时，忽略", null)
+            }
+            val topOk = topRightCorner && markerTop
             val bottomOk = bottomRightCorner && markerTop && clickTarget != null
             if (!topOk && !bottomOk) {
-                return Eval(0, "纯倒计时且不在右上/右下角（或右下角证据不足），忽略", null)
+                return Eval(0, "纯倒计时不在右上/右下角或缺少顶部广告标识，忽略", null)
             }
         }
 
         // 不带“跳过”词的弱候选（页面上的“关闭/×”/纯倒计时数字）：普通页面里很常见，必须多重证据才认可
         if (!hasSkipWord) {
             if (!adMarker) return Eval(0, "非跳过词且无广告标识，忽略", null)
+            if (!isCountdown) {
+                // “关闭 / ×”类：必须在右上区域（广告弹窗/开屏的关闭位），内容页中间/底部的“关闭”不点
+                if (!topRight) return Eval(0, "关闭类按钮不在右上区域，忽略", null)
+            }
             if (clickTarget == null && !topRightCorner) {
                 return Eval(0, "非跳过词、不在右上边角且不可点击，忽略", null)
             }
@@ -474,7 +501,8 @@ object AdDetector {
         if (score < SCORE_THRESHOLD) return Eval(score, detail, null)
 
         val countdownButton = isCountdown && !hasSkipWord
-        return Eval(score, detail, Hit(text, score, bounds, clickTarget, hasSkipWord, countdownButton))
+        val cdValue = if (countdownButton) countdownValue(text) else -1
+        return Eval(score, detail, Hit(text, score, bounds, clickTarget, hasSkipWord, countdownButton, cdValue))
     }
 
     private fun collectRoots(service: AccessibilityService, pkg: String): List<AccessibilityNodeInfo> {

@@ -26,6 +26,7 @@ dist/*
 !dist/AdSkipGuard-v1.1.1.apk
 !dist/AdSkipGuard-v1.2.0.apk
 !dist/AdSkipGuard-v1.2.2.apk
+!dist/AdSkipGuard-v1.2.3.apk
 /*.apk
 
 # 设计稿与内部文档（仅保留 README）

@@ -50,6 +50,31 @@ class AdSession {
     @Volatile
     var generation: Int = 0
 
+    // ---- 纯倒计时（无“跳过”字样）两阶段确认状态 ----
+    // 纯数字候选第一次出现时先只记录、不点击，等后续扫描看到数值严格递减才确认是倒计时按钮；
+    // 静态数字（价格/角标/评分等）永远不会递减，超时后把该位置标记为已拒绝，本会话不再点它。
+    @Volatile
+    var cdValue: Int = -1
+    @Volatile
+    var cdCx: Int = -1
+    @Volatile
+    var cdCy: Int = -1
+    @Volatile
+    var cdFirstAt: Long = 0L
+    @Volatile
+    var cdRejectedCx: Int = -1
+    @Volatile
+    var cdRejectedCy: Int = -1
+
+    private fun clearCountdownConfirm() {
+        cdValue = -1
+        cdCx = -1
+        cdCy = -1
+        cdFirstAt = 0L
+        cdRejectedCx = -1
+        cdRejectedCy = -1
+    }
+
     fun start(pkg: String, now: Long, windowMs: Long) {
         // 先自增代次，让旧会话在途的扫描/延迟点击立刻失效，再覆盖其余字段
         generation++
@@ -62,6 +87,7 @@ class AdSession {
         skipped = false
         extended = false
         skipRecorded = false
+        clearCountdownConfirm()
         this.windowMs = windowMs
     }
 
@@ -76,6 +102,7 @@ class AdSession {
         skipped = false
         extended = false
         skipRecorded = false
+        clearCountdownConfirm()
     }
 
     /**

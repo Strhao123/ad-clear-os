@@ -1,8 +1,13 @@
 package com.adskip.guard.ui
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ComponentName
 import android.content.Intent
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
@@ -14,6 +19,8 @@ import android.text.TextWatcher
 import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
@@ -43,10 +50,7 @@ class MainActivity : Activity() {
     private lateinit var tvDot: View
     private lateinit var tvStatus: TextView
     private lateinit var tvStatusSub: TextView
-    private lateinit var sealRingOuter: View
-    private lateinit var sealRingInner: View
-    private lateinit var sealCore: View
-    private lateinit var ivSeal: ImageView
+    private lateinit var ivBrand: ImageView
     private lateinit var btnOpenSettings: Button
     private lateinit var btnGoEnable: Button
     private lateinit var tvStatTotal: TextView
@@ -118,6 +122,11 @@ class MainActivity : Activity() {
     private var updatingBatchUi = false
     private var appsLoading = false
 
+    /** 品牌标状态动效：当前已呈现的开关状态；null 表示尚未初始化 */
+    private var brandActive: Boolean? = null
+    private var brandStateAnim: ValueAnimator? = null
+    private var brandPulseAnim: ValueAnimator? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -126,10 +135,7 @@ class MainActivity : Activity() {
         tvDot = findViewById(R.id.tvDot)
         tvStatus = findViewById(R.id.tvStatus)
         tvStatusSub = findViewById(R.id.tvStatusSub)
-        sealRingOuter = findViewById(R.id.sealRingOuter)
-        sealRingInner = findViewById(R.id.sealRingInner)
-        sealCore = findViewById(R.id.sealCore)
-        ivSeal = findViewById(R.id.ivSeal)
+        ivBrand = findViewById(R.id.ivBrand)
         btnOpenSettings = findViewById(R.id.btnOpenSettings)
         btnGoEnable = findViewById(R.id.btnGoEnable)
         tvStatTotal = findViewById(R.id.tvStatTotal)
@@ -310,6 +316,12 @@ class MainActivity : Activity() {
         if (currentTab == TAB_LOGS) refreshLog()
         syncKeeper()
         ensureNotifPermission()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        // 页面不可见时停掉呼吸，回到页面由 refreshStatus 自动续上
+        cancelBrandAnims()
     }
 
     /**
@@ -514,11 +526,100 @@ class MainActivity : Activity() {
         // 开启态：左下角安静的设置入口；未开启态：首屏唯一主行动
         btnOpenSettings.visibility = if (on) View.VISIBLE else View.GONE
         btnGoEnable.visibility = if (on) View.GONE else View.VISIBLE
-        // 守护印：开启为松烟绿实心印 + 双层光环，关闭退为线框
-        sealCore.setBackgroundResource(if (active) R.drawable.bg_seal_on else R.drawable.bg_seal_off)
-        sealRingInner.setBackgroundResource(if (active) R.drawable.seal_ring_inner_on else R.drawable.seal_ring_inner_off)
-        sealRingOuter.setBackgroundResource(if (active) R.drawable.seal_ring_outer_on else R.drawable.seal_ring_outer_off)
-        ivSeal.setColorFilter(getColor(if (active) R.color.seal_ink else R.color.muted))
+        // 品牌标：状态变化时播放切换过渡（原色弹性放大 / 灰阶内收淡化），守护中持续轻微呼吸
+        if (brandActive != active) {
+            val first = brandActive == null
+            brandActive = active
+            animateBrand(active, animate = !first)
+        } else if (brandStateAnim == null && active && brandPulseAnim?.isRunning != true) {
+            startBrandPulse()
+        } else if (brandStateAnim == null && !active && brandPulseAnim == null) {
+            applyBrandFrame(0f, 0.5f, 1f)
+        }
+    }
+
+    // =====================================================================
+    // 品牌标状态动效
+    // =====================================================================
+
+    /** 统一落笔：饱和度 1=原色 / 0=灰阶，alpha 与缩放同帧生效 */
+    private fun applyBrandFrame(saturation: Float, alpha: Float, scale: Float) {
+        ivBrand.alpha = alpha
+        ivBrand.scaleX = scale
+        ivBrand.scaleY = scale
+        ivBrand.colorFilter = if (saturation >= 0.995f) {
+            null
+        } else {
+            ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(saturation.coerceIn(0f, 1f)) })
+        }
+    }
+
+    private fun cancelBrandAnims() {
+        brandStateAnim?.let { brandStateAnim = null; it.cancel() }
+        brandPulseAnim?.let { brandPulseAnim = null; it.cancel() }
+    }
+
+    /**
+     * 状态切换动效：
+     *  - 开启：灰阶淡化态弹回原色（easeOutBack 轻微过冲），结束后进入呼吸循环；
+     *  - 关闭：原色内收并淡化为灰阶，停掉呼吸。
+     */
+    private fun animateBrand(active: Boolean, animate: Boolean) {
+        cancelBrandAnims()
+        if (!animate) {
+            applyBrandFrame(if (active) 1f else 0f, if (active) 1f else 0.5f, 1f)
+            if (active) startBrandPulse()
+            return
+        }
+        val startSat = if (active) 0f else 1f
+        val endSat = if (active) 1f else 0f
+        val startAlpha = if (active) 0.5f else 1f
+        val endAlpha = if (active) 1f else 0.5f
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (active) 460L else 240L
+            interpolator = LinearInterpolator()
+            addUpdateListener { va ->
+                val t = va.animatedValue as Float
+                val f = 1f - (1f - t) * (1f - t)   // 颜色/透明度：减速淡入淡出
+                val scale = if (active) {
+                    // easeOutBack：弹回时带一点过冲
+                    val c1 = 2.2f
+                    val c3 = c1 + 1f
+                    val x = t - 1f
+                    val back = 1f + c3 * x * x * x + c1 * x * x
+                    0.82f + (1f - 0.82f) * back
+                } else {
+                    1f - 0.10f * f
+                }
+                applyBrandFrame(startSat + (endSat - startSat) * f, startAlpha + (endAlpha - startAlpha) * f, scale)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (brandStateAnim !== animation) return
+                    brandStateAnim = null
+                    if (brandActive == true) startBrandPulse() else applyBrandFrame(0f, 0.5f, 1f)
+                }
+            })
+        }
+        brandStateAnim = anim
+        anim.start()
+    }
+
+    /** 守护中呼吸：约 2 秒一个来回的轻微缩放与明暗浮动 */
+    private fun startBrandPulse() {
+        brandPulseAnim?.let { brandPulseAnim = null; it.cancel() }
+        val anim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 1900L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { va ->
+                val f = va.animatedValue as Float
+                applyBrandFrame(1f, 1f - 0.05f * f, 1f + 0.03f * f)
+            }
+        }
+        brandPulseAnim = anim
+        anim.start()
     }
 
     private fun isAccessibilityEnabled(): Boolean {

@@ -141,42 +141,14 @@
                             android:textSize="12.5sp" />
                     </LinearLayout>
 
-                    <!-- 守护印：核心 84 + 双层光环 102 / 120 -->
-                    <FrameLayout
-                        android:id="@+id/sealWrap"
-                        android:layout_width="120dp"
-                        android:layout_height="120dp">
-
-                        <View
-                            android:id="@+id/sealRingOuter"
-                            android:layout_width="120dp"
-                            android:layout_height="120dp"
-                            android:layout_gravity="center"
-                            android:background="@drawable/seal_ring_outer_off" />
-
-                        <View
-                            android:id="@+id/sealRingInner"
-                            android:layout_width="102dp"
-                            android:layout_height="102dp"
-                            android:layout_gravity="center"
-                            android:background="@drawable/seal_ring_inner_off" />
-
-                        <View
-                            android:id="@+id/sealCore"
-                            android:layout_width="84dp"
-                            android:layout_height="84dp"
-                            android:layout_gravity="center"
-                            android:background="@drawable/bg_seal_off" />
-
-                        <ImageView
-                            android:id="@+id/ivSeal"
-                            android:layout_width="34dp"
-                            android:layout_height="34dp"
-                            android:layout_gravity="center"
-                            android:contentDescription="@null"
-                            android:src="@drawable/ic_skip"
-                            android:tint="@color/muted" />
-                    </FrameLayout>
+                    <!-- 品牌标：透明底新 Logo，守护中原色呼吸，未开启时灰阶淡化 -->
+                    <ImageView
+                        android:id="@+id/ivBrand"
+                        android:layout_width="108dp"
+                        android:layout_height="108dp"
+                        android:contentDescription="@null"
+                        android:scaleType="fitCenter"
+                        android:src="@drawable/img_brand_logo" />
                 </LinearLayout>
 
                 <!-- 未开启时出现的唯一主行动 -->

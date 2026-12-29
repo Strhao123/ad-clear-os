@@ -32,4 +32,7 @@
     <color name="log_line">#24282A</color>
     <color name="term_jade">#7ED0B6</color>
     <color name="seal_ink">#F6F3EC</color>
+
+    <!-- 应用图标底色（与设计方案背景一致） -->
+    <color name="ic_launcher_background">#F7F8FC</color>
 </resources>

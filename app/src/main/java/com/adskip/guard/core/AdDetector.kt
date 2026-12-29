@@ -85,7 +85,9 @@ object AdDetector {
     private data class Item(
         val node: AccessibilityNodeInfo,
         val clickableAncestor: AccessibilityNodeInfo?,
-        val depth: Int
+        val depth: Int,
+        /** 祖先节点是否为可编辑输入控件（EditText 等）：输入框内/内的文字绝不作为候选 */
+        val inEditable: Boolean = false
     )
 
     private class Eval(val score: Int, val detail: String, val hit: Hit?)
@@ -213,6 +215,21 @@ object AdDetector {
             null
         }
 
+    /**
+     * 是否是输入控件或其后代：EditText / 自动补全框 / 任意 isEditable 节点。
+     * 用户输入的文字（如搜索框里输入“跳过”）会原样变成无障碍节点的 text，
+     * 绝不能把输入框里的内容当成“跳过”按钮点击。
+     */
+    private fun isEditableNode(node: AccessibilityNodeInfo): Boolean {
+        return try {
+            if (node.isEditable) return true
+            val cn = node.className?.toString()?.lowercase().orEmpty()
+            cn.contains("edittext") || cn.contains("autocompletetextview")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     /** id 是否像“跳过”按钮（只取斜杠后的短名，排除上一首/下一首等媒体控制 id） */
     private fun isSkipId(rawId: String?): Boolean {
         if (rawId.isNullOrEmpty()) return false
@@ -293,16 +310,23 @@ object AdDetector {
             }
             if (visible) visibleCount++
             val text = nodeText(node)
-            if (nodeAdMarker(node, text)) {
+            // 输入控件内的文字是用户输入内容（比如搜索词“跳过”），既不参与广告标识判定，也不参与跳过候选判定
+            val nodeEditable = item.inEditable || isEditableNode(node)
+            if (!nodeEditable && nodeAdMarker(node, text)) {
                 markerAny = true
                 if (!markerTop) {
                     val mb = Rect()
-                    node.getBoundsInScreen(mb)
-                    if (!mb.isEmpty && mb.top < sh * 0.35) markerTop = true
+                    val mbOk = try {
+                        node.getBoundsInScreen(mb)
+                        !mb.isEmpty
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (mbOk && mb.top < sh * 0.35) markerTop = true
                 }
             }
 
-            if (visible) {
+            if (visible && !nodeEditable) {
                 val shortText = text.length <= 16
                 val lower = text.lowercase()
                 val labelSkip = shortText && text.isNotEmpty() && nodeSkipLabel(node, text, skipWords)
@@ -344,7 +368,7 @@ object AdDetector {
                         null
                     } ?: continue
                     allNodes.add(child)
-                    queue.addLast(Item(child, nextClickable, item.depth + 1))
+                    queue.addLast(Item(child, nextClickable, item.depth + 1, nodeEditable))
                 }
             }
         }
@@ -397,7 +421,11 @@ object AdDetector {
         idSkipOnly: Boolean = false
     ): Eval {
         val bounds = Rect()
-        node.getBoundsInScreen(bounds)
+        try {
+            node.getBoundsInScreen(bounds)
+        } catch (_: Exception) {
+            return Eval(0, "", null)
+        }
         if (bounds.isEmpty) return Eval(0, "", null)
 
         // 整屏区域（广告容器 / 全屏可点击跳转区）绝不点击
@@ -416,7 +444,11 @@ object AdDetector {
             clickTarget = node
         } else if (clickableAncestor != null) {
             val ab = Rect()
-            clickableAncestor.getBoundsInScreen(ab)
+            try {
+                clickableAncestor.getBoundsInScreen(ab)
+            } catch (_: Exception) {
+                ab.setEmpty()
+            }
             val aArea = ab.width().toLong() * ab.height()
             if (!ab.isEmpty && aArea < screenArea * 0.8) clickTarget = clickableAncestor
         }
@@ -427,6 +459,35 @@ object AdDetector {
             if (clickTarget == null) return Eval(0, "id含跳过但不可点击，忽略", null)
             if (!(topRightCorner || (adMarker && bottomRightCorner))) {
                 return Eval(0, "id含跳过但不在右上角（或缺乏广告证据），忽略", null)
+            }
+        }
+
+        // 带“跳过”字样的候选必须是“像跳过按钮的控件”：
+        //  - 普通文本（正文、聊天消息、商品标题、搜索历史词）不可点击或不在跳过区域 → 不认；
+        //  - 输入框/搜索栏/列表行/通栏按钮：可点击目标过宽或过高 → 不认（例如闲鱼搜索栏里显示搜索词“跳过”）；
+        //  - 必须在跳过按钮常见位置：右上区域，或屏幕底部区域（B 站等把跳过放在右下/底部）。
+        //  - 例外：不可点击的纯文本只有在右上边角（topRightCorner）才勉强认可，兼容个别自绘广告的 TextView 跳过。
+        if (hasSkipWord && !idSkipOnly) {
+            if (clickTarget == null) {
+                if (!topRightCorner) {
+                    return Eval(0, "跳过词不可点击且不在右上边角（疑似正文/输入内容），忽略", null)
+                }
+            } else {
+                val tb = Rect()
+                val tbOk = try {
+                    clickTarget.getBoundsInScreen(tb)
+                    !tb.isEmpty
+                } catch (_: Exception) {
+                    false
+                }
+                if (!tbOk) return Eval(0, "跳过词点击区域无效，忽略", null)
+                if (tb.width() > sw * 0.60 || tb.height() > sh * 0.20) {
+                    return Eval(0, "跳过词位于过宽/过高容器（疑似输入框、搜索栏、列表行或通栏），忽略", null)
+                }
+                val inSkipZone = topRight || bounds.top >= sh * 0.68 || tb.top >= sh * 0.68
+                if (!inSkipZone) {
+                    return Eval(0, "跳过词不在右上/底部跳过区域（疑似页面内容或输入内容），忽略", null)
+                }
             }
         }
 
